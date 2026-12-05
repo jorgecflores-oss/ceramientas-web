@@ -59,6 +59,8 @@ export function HornoPage() {
   const loadCurvaFromStorage = useHornoStore((s) => s.loadCurvaFromStorage)
   const setHorno = useHornoStore((s) => s.setHorno)
   const tInicio = useHornoStore((s) => s.tInicio)
+  // Mismo origen que usa el gráfico: tInicio puede quedar null durante la teórica provisional
+  const tEje = puntosTeoricos[0]?.t ?? tInicio
   const ultimoYMax = useHornoStore((s) => s.ultimoYMax)
   const snapshot = useHornoStore((s) => s.snapshot)
   const programaActivo = useHornoStore((s) => s.programaActivo)
@@ -78,6 +80,8 @@ export function HornoPage() {
   const toastIdRef           = useRef(0)
   const mountTimeRef         = useRef(Date.now())
   const lastHttpFallbackRef  = useRef(0)
+  // >0 mientras corre resincronizarCurvaReal: frena los polls incrementales de /curva
+  const resyncEnCursoRef     = useRef(0)
   type CurvaMetaPaso = { v: number; t: number; d: number }
   type CurvaMetaPayload = { nombre: string; idx: number; tempInicio?: number; pasos: CurvaMetaPaso[] }
   const curvaMetaRef = useRef<CurvaMetaPayload | null>(null)
@@ -106,7 +110,7 @@ export function HornoPage() {
     const unsub = suscribirEstado(horno.hornoId, (data) => {
       setEstado(data)
       registrarRespuesta(horno.hornoId, 'mqtt')
-      if (esProcesoActivo(data.estado)) {
+      if (esProcesoActivo(data.estado) && resyncEnCursoRef.current === 0) {
         const ahora = Date.now()
         if (ahora - ultimoFetchCurva >= 5000) {
           ultimoFetchCurva = ahora
@@ -165,10 +169,14 @@ export function HornoPage() {
     if (!horno?.hornoId || !pass) return
     const hid = horno.hornoId
     let cancelado = false
-    getEventos(hid, 0)
-      .then(r => { if (!cancelado && !r.hora_valida) return postHora(hid, Math.floor(Date.now() / 1000)) })
-      .catch(() => { /* firmware sin /eventos o sin respuesta: nada que sincronizar */ })
-    return () => { cancelado = true }
+    // Diferido 30 s: no competir con la descarga de la curva al abrir (requests MQTT serializados)
+    const timer = setTimeout(() => {
+      if (cancelado) return
+      getEventos(hid, 0)
+        .then(r => { if (!cancelado && !r.hora_valida) return postHora(hid, Math.floor(Date.now() / 1000)) })
+        .catch(() => { /* firmware sin /eventos o sin respuesta: nada que sincronizar */ })
+    }, 30000)
+    return () => { cancelado = true; clearTimeout(timer) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [horno?.hornoId, pass])
 
@@ -223,18 +231,18 @@ export function HornoPage() {
   useEffect(() => {
     const estadoActual = estado?.estado
     const activo = estadoActual === 'ejecutando' || estadoActual === 'rampa' || estadoActual === 'meseta'
-    if (!tInicio || !activo) {
+    if (!tEje || !activo) {
       setXAhora(undefined)
       return
     }
     const actualizar = () => {
-      const min = (Date.now() - tInicio) / 60000
+      const min = (Date.now() - tEje) / 60000
       setXAhora(min)
     }
     actualizar()
     const id = setInterval(actualizar, 5000)
     return () => clearInterval(id)
-  }, [tInicio, estado?.estado])
+  }, [tEje, estado?.estado])
 
   // Tick para re-renderizar LEDs + fallback HTTP cuando MQTT lleva >60s sin entregar.
   // Chrome en Android puede "congelar" el WebSocket sin cerrarlo: el cliente MQTT
@@ -463,6 +471,7 @@ export function HornoPage() {
   }
 
   async function resincronizarCurvaReal(hornoId: string, tAncla: number): Promise<number | null> {
+    resyncEnCursoRef.current++
     try {
       // Paginado compartido con la exportación (hornoService.paginarCurvaCompleta)
       const { epoch: epochBuffer, t0: t0Buffer, f: fPrimera, desde, pts: todos } = await paginarCurvaCompleta(hornoId)
@@ -485,6 +494,8 @@ export function HornoPage() {
       }
     } catch (e) {
       console.error('[CURVA_RESYNC] error', e)
+    } finally {
+      resyncEnCursoRef.current--
     }
     return null
   }

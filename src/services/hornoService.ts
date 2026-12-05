@@ -89,7 +89,12 @@ export async function paginarCurvaCompleta(
   let pts: { m: number; t: number }[] = []
   for (let i = 0; i < 15; i++) {
     if (cancelar?.v) break
-    const curva = await getCurva(hornoId, desde)
+    const inicio = Date.now()
+    const curva = await getCurva(hornoId, desde).catch(e => {
+      console.warn('[CURVA_PAG]', i, 'falló ms', Date.now() - inicio, e)
+      throw e
+    })
+    console.log('[CURVA_PAG]', i, 'pts', curva.pts.length, 'total', curva.total, 'ms', Date.now() - inicio)
     if (i === 0) fPrimera = curva.f ?? 1
     epoch = curva.epoch
     t0 = curva.t0
