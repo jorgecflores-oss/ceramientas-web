@@ -57,6 +57,8 @@ export interface EstadoMQTT {
   termocuplaConfirmada: boolean
   estado: EstadoHorno
   zonas?: EstadoZona[]
+  programadoInicio?: number  // epoch seg del inicio programado, 0 sin agenda; undefined = firmware sin soporte
+  programadoIdx?: number     // idx del programa agendado, -1 sin agenda
 }
 
 export interface Paso {
@@ -137,6 +139,8 @@ export type TipoNotif =
   | 'alarma_exceso'
   | 'alarma_sensor'
   | 'detenido'
+  | 'programado_ok'
+  | 'programado_fallo'
 
 export interface NotifMQTT {
   tipo: TipoNotif

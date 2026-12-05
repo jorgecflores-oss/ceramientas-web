@@ -310,6 +310,8 @@ function mapearEstado(d: any): EstadoMQTT {
     rele: d.r ?? d.rele ?? false,
     rampaLenta: d.rl ?? d.rampaLenta ?? false,
     rampaLentaSilenciada: d.rls ?? d.rampaLentaSilenciada,
+    programadoInicio: d.pi ?? d.programadoInicio,
+    programadoIdx: d.pp ?? d.programadoIdx,
     rampaRapida: d.rr ?? d.rampaRapida ?? false,
     corteLuz: d.cl ?? d.corteLuz ?? false,
     termocuplaAbierta: d.tc ?? d.termocuplaAbierta ?? false,

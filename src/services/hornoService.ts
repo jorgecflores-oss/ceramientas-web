@@ -161,6 +161,15 @@ export async function postHora(hornoId: string, epochSeg: number) {
   return (await hornoRequest(hornoId, 'hora', 'POST', JSON.stringify({ epoch: epochSeg }))).data
 }
 
+// Inicio programado: el equipo espera y arranca solo. El firmware busca "acepta":true sin espacios
+export async function postProgramado(hornoId: string, idx: number, inicioEpochSeg: number, acepta: boolean) {
+  return (await hornoRequest(hornoId, 'programado', 'POST', JSON.stringify({ idx, inicio: inicioEpochSeg, acepta }))).data
+}
+
+export async function deleteProgramado(hornoId: string) {
+  return (await hornoRequest(hornoId, 'programado', 'DELETE')).data
+}
+
 export async function consultarInfoMQTT(
   hornoId: string
 ): Promise<{ ok: boolean; nombre?: string; version?: string; reclamado?: boolean }> {

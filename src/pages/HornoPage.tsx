@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
 import { useHornoStore, anclaCurva, UMBRAL_REBASE_MS, UNIX_MINIMO } from '../store/hornoStore'
 import { suscribirEstado, suscribirNotif, suscribirCurvaMeta, suscribirOnline, publicarComando, estaConectado, detenerMQTT, iniciarMQTT } from '../services/mqttService'
-import { postComando, getProgramas, getConfig, getEstado, getCurva, refreshIPCache, paginarCurvaCompleta, getEventos, postHora } from '../services/hornoService'
+import { postComando, getProgramas, getConfig, getEstado, getCurva, refreshIPCache, paginarCurvaCompleta, getEventos, postHora, deleteProgramado } from '../services/hornoService'
 import { CurvaGrafico } from '../components/CurvaGrafico'
 import { SelectorHorno } from '../components/SelectorHorno'
 import { calcularCurvaTeorica } from '../utils/curvaTeorica'
@@ -10,6 +10,7 @@ import { matchPrograma } from '../utils/matchPrograma'
 import { feedbackBoton } from '../utils/feedback'
 import { STORAGE_KEYS } from '../utils/constants'
 import { calcularEstadoConexion } from '../utils/conexion'
+import { pasoActivo, pasosEfectivos, duracionMinutos, formatearDiaHora, mensajeErrorProgramado } from '../utils/programado'
 import type { PuntoCurva, Programa } from '../types/horno'
 import { esProcesoActivo, esProgramaActivo } from '../types/horno'
 import { exportarInformeHorneada, exportarCurvaHorno, resolverProgramaDesdeHistorial } from '../utils/exportarInforme'
@@ -194,6 +195,8 @@ export function HornoPage() {
           rele: data.r ?? data.rele ?? false,
           rampaLenta: data.rl ?? data.rampaLenta ?? false,
           rampaLentaSilenciada: data.rls ?? data.rampaLentaSilenciada,
+          programadoInicio: data.pi ?? data.programadoInicio,
+          programadoIdx: data.pp ?? data.programadoIdx,
           rampaRapida: data.rr ?? data.rampaRapida ?? false,
           corteLuz: data.cl ?? data.corteLuz ?? false,
           termocuplaAbierta: data.tc ?? data.termocuplaAbierta ?? false,
@@ -400,6 +403,10 @@ export function HornoPage() {
         mostrarToast(`${horno.nombre}: ${notif.msg ?? 'Exceso de temperatura final'}`, 'warn')
       } else if (notif.tipo === 'rampa_lenta') {
         mostrarToast(`${horno.nombre}: ${notif.msg ?? 'La rampa progresa muy lentamente'}`, 'warn')
+      } else if (notif.tipo === 'programado_ok') {
+        mostrarToast(`${horno.nombre}: ${notif.msg ?? 'Arrancó la horneada programada'}`, 'info')
+      } else if (notif.tipo === 'programado_fallo') {
+        mostrarToast(`${horno.nombre}: No arrancó la horneada programada. ${notif.msg ?? ''}`, 'error')
       }
     })
     return unsub
@@ -411,6 +418,32 @@ export function HornoPage() {
     if (!mqttOk) {
       try { await postComando(horno.hornoId, cmd) } catch { /* sin conexión */ }
     }
+  }
+
+  // Inicio programado: cancelar la agenda del equipo
+  async function cancelarProgramado() {
+    if (!horno) return
+    if (!confirm('¿Cancelar el inicio programado?')) return
+    feedbackBoton()
+    try {
+      await deleteProgramado(horno.hornoId)
+      const actual = useHornoStore.getState().estados[horno.hornoId]
+      if (actual) setEstado({ ...actual, programadoInicio: 0, programadoIdx: -1 })
+    } catch (e) {
+      mostrarToast(mensajeErrorProgramado(e instanceof Error ? e.message : 'Error cancelando'), 'error')
+    }
+  }
+
+  // Inicio programado: arrancar ya el programa agendado (el equipo cancela la agenda solo)
+  async function arrancarProgramadoYa(idx: number, nombre: string) {
+    if (!horno) return
+    if (!confirm(`¿Arrancar ahora ${nombre}?`)) return
+    const st = useHornoStore.getState()
+    const conexion = calcularEstadoConexion(st.ultimoVia[horno.hornoId] ?? null, st.ultimoRespuestaAt[horno.hornoId] ?? 0)
+    if (conexion === 'offline' && !confirm('Sin respuesta reciente del horno. ¿Enviar igual?')) return
+    localStorage.setItem(STORAGE_KEYS.ULTIMO_PROG(horno.hornoId), String(idx))
+    feedbackBoton()
+    await enviarCmd(`ejecutar:${idx}`)
   }
 
   function cancelarRetryContinuar() {
@@ -845,6 +878,16 @@ export function HornoPage() {
 
   const estadoConexion = calcularEstadoConexion(ultimoVia, ultimoAt)
 
+  // Inicio programado (firmware con soporte): banner con la agenda del equipo
+  const programadoInicioSeg = estado?.programadoInicio ?? 0
+  const programadoIdx = estado?.programadoIdx ?? -1
+  const progAgendado = programadoIdx >= 0 ? programas[programadoIdx] : undefined
+  const nombreAgendado = progAgendado?.nombre || `Programa ${programadoIdx}`
+  const pasosAgendado = progAgendado && Array.isArray(progAgendado.pasos) ? pasosEfectivos(progAgendado) : []
+  const finAgendadoMs = pasosAgendado.some(pasoActivo)
+    ? programadoInicioSeg * 1000 + duracionMinutos(pasosAgendado) * 60_000
+    : null
+
   return (
     <>
     <div className="min-h-screen bg-neutral-950 text-white p-6 pb-24">
@@ -879,6 +922,34 @@ export function HornoPage() {
           />
         </div>
       </div>
+
+      {programadoInicioSeg > 0 && (
+        <div className="mb-6 bg-amber-500/10 border border-amber-500/60 rounded-2xl px-4 py-3">
+          <p className="text-sm font-semibold text-amber-400">⏰ Inicio programado</p>
+          <p className="text-sm text-white mt-1">{nombreAgendado} — {formatearDiaHora(programadoInicioSeg * 1000)}</p>
+          {finAgendadoMs !== null && (
+            <p className="text-xs text-neutral-400 mt-1">Fin estimado: {formatearDiaHora(finAgendadoMs)}</p>
+          )}
+          {Date.now() >= programadoInicioSeg * 1000 && (
+            <p className="text-xs text-amber-300 mt-1">Hora cumplida: esperando que el equipo arranque.</p>
+          )}
+          <div className="flex gap-2 mt-3">
+            <button
+              onClick={cancelarProgramado}
+              className="flex-1 py-2 border border-neutral-700 hover:bg-neutral-800 rounded-lg text-sm text-neutral-300 transition active:scale-95 duration-75"
+            >
+              Cancelar programación
+            </button>
+            <button
+              onClick={() => arrancarProgramadoYa(programadoIdx, nombreAgendado)}
+              disabled={programadoIdx < 0}
+              className="flex-1 py-2 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-lg text-sm font-semibold transition active:scale-95 duration-75"
+            >
+              Arrancar ya
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="bg-neutral-900 rounded-2xl mb-6 border border-neutral-800 overflow-hidden">
         <div className="p-6">

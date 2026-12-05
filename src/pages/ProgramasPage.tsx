@@ -1,19 +1,22 @@
 import { useEffect, useState } from 'react'
 import { useHornoStore } from '../store/hornoStore'
 import { SelectorHorno } from '../components/SelectorHorno'
-import { fetchProgramasOnce, postComando, postPrograma, deletePrograma } from '../services/hornoService'
+import { fetchProgramasOnce, postComando, postPrograma, deletePrograma, postProgramado, postHora } from '../services/hornoService'
 import { publicarComando } from '../services/mqttService'
 import { STORAGE_KEYS } from '../utils/constants'
 import { calcularEstadoConexion } from '../utils/conexion'
-import { esProgramaActivo } from '../types/horno'
+import { esProgramaActivo, esProcesoActivo } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
 import {
   CURVAS_CONO, conosDeCurva, conoDeTemperatura, tempDeCono, buscarCono, leerCurvaCono, guardarCurvaCono,
   type CurvaCono,
 } from '../utils/conos'
 import type { Programa, Paso } from '../types/horno'
+import {
+  pasoActivo, pasosEfectivos, duracionTotal, duracionMinutos,
+  proximaOcurrencia, inicioValido, formatearDiaHora, mensajeErrorProgramado,
+} from '../utils/programado'
 
-const pasoActivo = (p: Paso) => Boolean(p) && (p.velocidad !== 0 || p.temperatura !== 0 || p.tiempo !== 0)
 const tieneActivos = (prog: Programa) => Array.isArray(prog?.pasos) && prog.pasos.some(p => p != null && pasoActivo(p))
 
 // Signo de la rampa según la dirección de temperatura respecto del paso anterior:
@@ -30,37 +33,6 @@ function normalizarSignosRampa(pasos: Paso[]): Paso[] {
     }
     return paso
   })
-}
-
-// Aplica tempFinal al último paso activo, igual que matchPrograma.
-function pasosEfectivos(prog: Programa): Paso[] {
-  const activos = prog.pasos.filter(pasoActivo)
-  if ((prog.tempFinal ?? 0) > 0 && activos.length > 0) {
-    const lastActivo = activos[activos.length - 1]
-    const lastIdx = prog.pasos.lastIndexOf(lastActivo)
-    const result = [...prog.pasos]
-    result[lastIdx] = { ...result[lastIdx], temperatura: prog.tempFinal! }
-    return result
-  }
-  return prog.pasos
-}
-
-function duracionTotal(pasos: Paso[]): string {
-  let totalMin = 0
-  let tempActual = 20
-  for (const p of pasos) {
-    if (!pasoActivo(p)) continue
-    const velPorMin = Math.abs(p.velocidad) / 10
-    const delta = p.temperatura - tempActual
-    if (velPorMin > 0 && Math.abs(delta) > 0.5) {
-      totalMin += Math.abs(delta) / velPorMin
-    }
-    totalMin += p.tiempo
-    tempActual = p.temperatura
-  }
-  const h = Math.floor(totalMin / 60)
-  const m = Math.round(totalMin % 60)
-  return `${h}:${m.toString().padStart(2, '0')} hs`
 }
 
 const formatVel = (v: number) => `${(v / 10).toFixed(1)}°C/min`
@@ -126,6 +98,10 @@ export function ProgramasPage() {
   const horno = useHornoStore(s => s.hornoActivo)
   const programas = useHornoStore(s => s.programas)
   const setProgramas = useHornoStore(s => s.setProgramas)
+  const setEstado = useHornoStore(s => s.setEstado)
+  // Inicio programado: el firmware sin soporte no manda pi/programadoInicio
+  const soporteProgramado = useHornoStore(s => horno ? s.estados[horno.hornoId]?.programadoInicio !== undefined : false)
+  const programadoInicio = useHornoStore(s => horno ? s.estados[horno.hornoId]?.programadoInicio ?? 0 : 0)
   const [cargando, setCargando] = useState(false)
   const [error, setError] = useState('')
   const [reintento, setReintento] = useState(0)
@@ -141,6 +117,10 @@ export function ProgramasPage() {
   // Modal nuevo programa
   const [nuevoPrograma, setNuevoPrograma] = useState<{ nombre: string; pasos: Paso[]; velTexto: string[]; conoModo: boolean[] } | null>(null)
   const [guardandoNuevo, setGuardandoNuevo] = useState(false)
+
+  // Modal inicio programado. paso 'riesgo' = el horno pidió aceptación (sin Seguridad Extra)
+  const [programar, setProgramar] = useState<{ idx: number; nombre: string; hora: string; paso: 'hora' | 'riesgo'; entiendo: boolean } | null>(null)
+  const [enviandoProg, setEnviandoProg] = useState(false)
 
   // Curva de los conos Orton (°C/h). Defecto 150; se recuerda la última elegida.
   const [curvaCono, setCurvaCono] = useState<CurvaCono>(leerCurvaCono)
@@ -198,6 +178,9 @@ export function ProgramasPage() {
       alert('Hay una horneada en curso. Para ejecutar otro programa, detené primero la horneada.')
       return
     }
+    if ((st.estados[hornoId]?.programadoInicio ?? 0) > 0) {
+      if (!confirm('Hay un inicio programado. Si ejecutás ahora, se cancela. ¿Seguir?')) return
+    }
     const conexion = calcularEstadoConexion(st.ultimoVia[hornoId] ?? null, st.ultimoRespuestaAt[hornoId] ?? 0)
     if (conexion === 'offline') {
       if (!confirm('Sin respuesta reciente del horno. Si hay una horneada en curso, el horno ignora el comando. ¿Enviar igual?')) return
@@ -211,6 +194,52 @@ export function ProgramasPage() {
       } catch {
         alert('Error ejecutando programa')
       }
+    }
+  }
+
+  function abrirProgramar(idx: number, nombre: string) {
+    if (!horno) return
+    if (esProcesoActivo(useHornoStore.getState().estados[horno.hornoId]?.estado ?? null)) {
+      alert('El horno está en uso. Detené la horneada antes de programar.')
+      return
+    }
+    setProgramar({ idx, nombre, hora: '', paso: 'hora', entiendo: false })
+  }
+
+  async function enviarProgramado(acepta: boolean) {
+    if (!horno || !programar || !programar.hora) return
+    const hornoId = horno.hornoId
+    const { idx } = programar
+    // Se recalcula al confirmar: el modal pudo quedar abierto un rato
+    const ms = proximaOcurrencia(programar.hora)
+    if (!inicioValido(ms)) { alert(mensajeErrorProgramado('inicio_fuera_de_rango')); return }
+    const epoch = Math.floor(ms / 1000)
+    setEnviandoProg(true)
+    try {
+      try {
+        await postProgramado(hornoId, idx, epoch, acepta)
+      } catch (e) {
+        if (!(e instanceof Error) || e.message !== 'sin_hora') throw e
+        // El horno no tiene hora: mandarle la del celular y reintentar una sola vez
+        await postHora(hornoId, Math.floor(Date.now() / 1000))
+        await postProgramado(hornoId, idx, epoch, acepta)
+      }
+      localStorage.setItem(STORAGE_KEYS.ULTIMO_PROG(hornoId), String(idx))
+      const estadoActual = useHornoStore.getState().estados[hornoId]
+      if (estadoActual) setEstado({ ...estadoActual, programadoInicio: epoch, programadoIdx: idx })
+      feedbackBoton()
+      setProgramar(null)
+      alert(`Programado: ${formatearDiaHora(ms)}. Lo ves y lo cancelás en la pantalla Horno.`)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Error programando el inicio'
+      if (msg === 'requiere_aceptacion') {
+        // No es error: el equipo no tiene Seguridad Extra y pide aceptar el riesgo
+        setProgramar(p => p ? { ...p, paso: 'riesgo', entiendo: false } : p)
+        return
+      }
+      alert(mensajeErrorProgramado(msg))
+    } finally {
+      setEnviandoProg(false)
     }
   }
 
@@ -505,17 +534,121 @@ export function ProgramasPage() {
                   })}
                 </div>
 
-                <button
-                  onClick={() => ejecutar(p.idx)}
-                  className="w-full py-2 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500 rounded-lg text-orange-500 font-semibold transition active:scale-95 duration-75"
-                >
-                  🔥 Ejecutar
-                </button>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => ejecutar(p.idx)}
+                    className="flex-1 py-2 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500 rounded-lg text-orange-500 font-semibold transition active:scale-95 duration-75"
+                  >
+                    🔥 Ejecutar
+                  </button>
+                  {soporteProgramado && (
+                    <button
+                      onClick={() => abrirProgramar(p.idx, p.nombre)}
+                      className="flex-1 py-2 border border-neutral-700 hover:bg-neutral-800 rounded-lg text-neutral-300 font-semibold transition active:scale-95 duration-75"
+                    >
+                      ⏰ Programar
+                    </button>
+                  )}
+                </div>
               </div>
             )
           })}
         </div>
       </div>
+
+      {/* Modal inicio programado */}
+      {programar !== null && (() => {
+        const inicioMs = programar.hora ? proximaOcurrencia(programar.hora) : null
+        const valido = inicioMs !== null && inicioValido(inicioMs)
+        const prog = programas[programar.idx]
+        const pasos = prog ? pasosEfectivos(prog) : []
+        return (
+          <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[60] p-6">
+            <div className="bg-neutral-900 rounded-2xl p-6 max-w-sm w-full border border-neutral-800">
+              <h3 className="font-bold text-lg">Programar inicio</h3>
+              <p className="text-sm text-neutral-400 mb-4 truncate">{programar.nombre}</p>
+
+              {programar.paso === 'hora' ? (
+                <>
+                  <input
+                    type="time"
+                    value={programar.hora}
+                    onChange={e => setProgramar({ ...programar, hora: e.target.value })}
+                    className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-lg focus:border-orange-500 focus:outline-none mb-3"
+                  />
+                  {inicioMs !== null && valido && (
+                    <div className="text-sm text-neutral-300 space-y-1 mb-3">
+                      <p>Arranca: <span className="text-white font-semibold">{formatearDiaHora(inicioMs)}</span></p>
+                      <p>
+                        Fin estimado: <span className="text-white font-semibold">{formatearDiaHora(inicioMs + duracionMinutos(pasos) * 60_000)}</span>
+                        {' '}({duracionTotal(pasos)})
+                      </p>
+                    </div>
+                  )}
+                  {inicioMs !== null && !valido && (
+                    <p className="text-sm text-red-400 mb-3">{mensajeErrorProgramado('inicio_fuera_de_rango')}</p>
+                  )}
+                  {programadoInicio > 0 && (
+                    <p className="text-sm text-amber-400 mb-3">
+                      Ya hay un inicio programado ({formatearDiaHora(programadoInicio * 1000)}). Este lo reemplaza.
+                    </p>
+                  )}
+                  <p className="text-xs text-neutral-500 mb-5">
+                    Dejá el horno cargado y cerrado, con la termocupla colocada. En el equipo se cancela con UP+DOWN. Si no arranca, el aviso llega por ntfy.
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setProgramar(null)}
+                      disabled={enviandoProg}
+                      className="flex-1 py-2.5 border border-neutral-700 rounded-xl text-neutral-400 text-sm hover:bg-neutral-800 transition"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      onClick={() => enviarProgramado(false)}
+                      disabled={enviandoProg || !valido}
+                      className="flex-1 py-2.5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-xl font-semibold transition active:scale-95 duration-75"
+                    >
+                      {enviandoProg ? 'Enviando...' : 'Programar'}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm text-amber-400 mb-4">
+                    Este equipo no tiene Seguridad Extra activada. Va a arrancar y calentar sin nadie presente. Si el contactor queda pegado, el equipo no puede cortar la energía.
+                  </p>
+                  <label className="flex items-center gap-2 text-sm text-neutral-300 mb-5">
+                    <input
+                      type="checkbox"
+                      checked={programar.entiendo}
+                      onChange={e => setProgramar({ ...programar, entiendo: e.target.checked })}
+                      className="w-4 h-4 accent-orange-500"
+                    />
+                    Entiendo el riesgo
+                  </label>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setProgramar(null)}
+                      disabled={enviandoProg}
+                      className="flex-1 py-2.5 border border-neutral-700 rounded-xl text-neutral-400 text-sm hover:bg-neutral-800 transition"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      onClick={() => enviarProgramado(true)}
+                      disabled={enviandoProg || !programar.entiendo}
+                      className="flex-1 py-2.5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-xl font-semibold transition active:scale-95 duration-75"
+                    >
+                      {enviandoProg ? 'Enviando...' : 'Programar igual'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )
+      })()}
 
       {/* Modal confirmación borrar */}
       {confirmarBorrar !== null && (
