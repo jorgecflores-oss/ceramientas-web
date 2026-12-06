@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useHornoStore } from '../store/hornoStore'
 import { SelectorHorno } from '../components/SelectorHorno'
 import { fetchProgramasOnce, postComando, postPrograma, deletePrograma, postProgramado, postHora } from '../services/hornoService'
@@ -14,7 +14,7 @@ import {
 import type { Programa, Paso } from '../types/horno'
 import {
   pasoActivo, pasosEfectivos, duracionTotal, duracionMinutos,
-  proximaOcurrencia, inicioValido, formatearDiaHora, mensajeErrorProgramado,
+  resolverInicio, inicioValido, formatearDiaHora, mensajeErrorProgramado,
 } from '../utils/programado'
 
 const tieneActivos = (prog: Programa) => Array.isArray(prog?.pasos) && prog.pasos.some(p => p != null && pasoActivo(p))
@@ -121,6 +121,8 @@ export function ProgramasPage() {
   // Modal inicio programado. paso 'riesgo' = el horno pidió aceptación (sin Seguridad Extra)
   const [programar, setProgramar] = useState<{ idx: number; nombre: string; hora: string; paso: 'hora' | 'riesgo'; entiendo: boolean } | null>(null)
   const [enviandoProg, setEnviandoProg] = useState(false)
+  // ms de arranque que mostró el último render del modal (para detectar cambio de día al confirmar)
+  const msMostradoRef = useRef<number | null>(null)
 
   // Curva de los conos Orton (°C/h). Defecto 150; se recuerda la última elegida.
   const [curvaCono, setCurvaCono] = useState<CurvaCono>(leerCurvaCono)
@@ -197,6 +199,21 @@ export function ProgramasPage() {
     }
   }
 
+  // Mientras el modal está abierto, re-render cada 15 s para que hoy / muy cerca / mañana no queden viejos
+  const [, setTickProg] = useState(0)
+  const modalProgAbierto = programar !== null
+  useEffect(() => {
+    if (!modalProgAbierto) return
+    const id = setInterval(() => setTickProg(n => n + 1), 15_000)
+    return () => clearInterval(id)
+  }, [modalProgAbierto])
+
+  function mismoDiaCalendario(a: number, b: number): boolean {
+    const da = new Date(a)
+    const db = new Date(b)
+    return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate()
+  }
+
   function abrirProgramar(idx: number, nombre: string) {
     if (!horno) return
     if (esProcesoActivo(useHornoStore.getState().estados[horno.hornoId]?.estado ?? null)) {
@@ -211,8 +228,16 @@ export function ProgramasPage() {
     const hornoId = horno.hornoId
     const { idx } = programar
     // Se recalcula al confirmar: el modal pudo quedar abierto un rato
-    const ms = proximaOcurrencia(programar.hora)
+    const res = resolverInicio(programar.hora)
+    if ('error' in res) { alert(mensajeErrorProgramado(res.error)); return }
+    const ms = res.ms
     if (!inicioValido(ms)) { alert(mensajeErrorProgramado('inicio_fuera_de_rango')); return }
+    // Si el día calendario cambió respecto de lo que vio el usuario, que lo confirme de nuevo
+    const mostrado = msMostradoRef.current
+    if (mostrado !== null && !mismoDiaCalendario(mostrado, ms)) {
+      alert('La hora cambió de día. Revisá y confirmá de nuevo.')
+      return
+    }
     const epoch = Math.floor(ms / 1000)
     setEnviandoProg(true)
     try {
@@ -558,8 +583,13 @@ export function ProgramasPage() {
 
       {/* Modal inicio programado */}
       {programar !== null && (() => {
-        const inicioMs = programar.hora ? proximaOcurrencia(programar.hora) : null
+        const res = programar.hora ? resolverInicio(programar.hora) : null
+        const muyCerca = res !== null && 'error' in res
+        const inicioMs = res !== null && 'ms' in res ? res.ms : null
+        const esManana = res !== null && 'ms' in res && res.manana
         const valido = inicioMs !== null && inicioValido(inicioMs)
+        msMostradoRef.current = inicioMs
+        const horaTxt = programar.hora
         const prog = programas[programar.idx]
         const pasos = prog ? pasosEfectivos(prog) : []
         return (
@@ -576,6 +606,11 @@ export function ProgramasPage() {
                     onChange={e => setProgramar({ ...programar, hora: e.target.value })}
                     className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-lg focus:border-orange-500 focus:outline-none mb-3"
                   />
+                  {esManana && valido && (
+                    <p className="text-sm font-semibold text-amber-400 bg-amber-500/10 border border-amber-500/40 rounded-lg px-3 py-2 mb-3">
+                      Es para MAÑANA, no para hoy.
+                    </p>
+                  )}
                   {inicioMs !== null && valido && (
                     <div className="text-sm text-neutral-300 space-y-1 mb-3">
                       <p>Arranca: <span className="text-white font-semibold">{formatearDiaHora(inicioMs)}</span></p>
@@ -584,6 +619,9 @@ export function ProgramasPage() {
                         {' '}({duracionTotal(pasos)})
                       </p>
                     </div>
+                  )}
+                  {muyCerca && (
+                    <p className="text-sm text-red-400 mb-3">{mensajeErrorProgramado('muy_cerca')}</p>
                   )}
                   {inicioMs !== null && !valido && (
                     <p className="text-sm text-red-400 mb-3">{mensajeErrorProgramado('inicio_fuera_de_rango')}</p>
@@ -609,12 +647,20 @@ export function ProgramasPage() {
                       disabled={enviandoProg || !valido}
                       className="flex-1 py-2.5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-xl font-semibold transition active:scale-95 duration-75"
                     >
-                      {enviandoProg ? 'Enviando...' : 'Programar'}
+                      {enviandoProg ? 'Enviando...' : esManana ? `Programar para mañana ${horaTxt}` : 'Programar'}
                     </button>
                   </div>
                 </>
               ) : (
                 <>
+                  {inicioMs !== null && (
+                    <p className={`text-sm mb-3 ${esManana ? 'text-amber-400' : 'text-neutral-300'}`}>
+                      Arranca:{' '}
+                      <span className={esManana ? 'font-bold text-amber-300 uppercase' : 'text-white font-semibold'}>
+                        {formatearDiaHora(inicioMs)}
+                      </span>
+                    </p>
+                  )}
                   <p className="text-sm text-amber-400 mb-4">
                     Este equipo no tiene Seguridad Extra activada. Va a arrancar y calentar sin nadie presente. Si el contactor queda pegado, el equipo no puede cortar la energía.
                   </p>

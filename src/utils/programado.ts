@@ -44,17 +44,38 @@ export function duracionTotal(pasos: Paso[]): string {
   return `${h}:${m.toString().padStart(2, '0')} hs`
 }
 
-// Próxima vez que el reloj marca hhmm ("HH:MM"): hoy, o mañana si faltan menos de 2 min.
-export function proximaOcurrencia(hhmm: string, ahora: number = Date.now()): number {
+// Margen mínimo entre "ahora" y el arranque, y ventana hacia atrás en la que una hora se considera
+// "recién pasada" (error) en vez de "mañana".
+const ARRANQUE_MIN_MS = 3 * 60 * 1000
+const VENTANA_PASADO_MS = 30 * 60 * 1000
+
+export type ResultadoInicio = { ms: number; manana: boolean } | { error: 'muy_cerca' }
+
+// Resuelve "HH:MM" a un instante de arranque, sin saltar a mañana en silencio:
+// - t >= ahora + 3 min (borde incluido: justo 3 min es válido) → hoy
+// - ahora − 30 min <= t < ahora + 3 min → 'muy_cerca' (ya pasó hace poco o falta muy poco)
+// - t < ahora − 30 min → mañana (explícito, lo marca `manana`)
+export function resolverInicio(hhmm: string, ahora: number = Date.now()): ResultadoInicio {
   const [h, m] = hhmm.split(':').map(Number)
   const d = new Date(ahora)
   d.setHours(h, m, 0, 0)
-  if (d.getTime() < ahora + MARGEN_MS) d.setDate(d.getDate() + 1)  // setDate respeta cambios de horario
-  return d.getTime()
+  const t = d.getTime()
+  if (t >= ahora + ARRANQUE_MIN_MS) return { ms: t, manana: false }
+  if (t >= ahora - VENTANA_PASADO_MS) return { error: 'muy_cerca' }
+  d.setDate(d.getDate() + 1)  // setDate respeta cambios de horario
+  return { ms: d.getTime(), manana: true }
 }
 
 export function inicioValido(ms: number, ahora: number = Date.now()): boolean {
   return ms >= ahora + MARGEN_MS && ms <= ahora + DIA_MS - MARGEN_MS
+}
+
+const mismoDia = (a: Date, b: Date) =>
+  a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+
+// ¿El instante cae en el día calendario de hoy (hora local)?
+export function esHoy(ms: number): boolean {
+  return mismoDia(new Date(ms), new Date())
 }
 
 // "Hoy 03:00" / "Mañana 03:00" / "dd/mm 03:00" (24 h)
@@ -62,12 +83,9 @@ export function formatearDiaHora(ms: number): string {
   const d = new Date(ms)
   const dos = (n: number) => n.toString().padStart(2, '0')
   const hora = `${dos(d.getHours())}:${dos(d.getMinutes())}`
-  const hoy = new Date()
   const manana = new Date()
   manana.setDate(manana.getDate() + 1)
-  const mismoDia = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
-  if (mismoDia(d, hoy)) return `Hoy ${hora}`
+  if (esHoy(ms)) return `Hoy ${hora}`
   if (mismoDia(d, manana)) return `Mañana ${hora}`
   return `${dos(d.getDate())}/${dos(d.getMonth() + 1)} ${hora}`
 }
@@ -80,6 +98,7 @@ export function mensajeErrorProgramado(msg: string): string {
     case 'corte_pendiente': return 'Hay un corte de luz sin resolver. Elegí continuar o detener primero.'
     case 'sin_hora': return 'El horno todavía no tiene la hora. Verificá que tenga internet.'
     case 'inicio_fuera_de_rango': return 'La hora tiene que estar entre 2 minutos y 24 horas desde ahora.'
+    case 'muy_cerca': return 'Esa hora ya pasó o falta muy poco. Elegí una hora al menos 3 min adelante.'
     case 'programa_inexistente': return 'El programa no existe en el horno.'
   }
   if (msg.includes('not found') || msg.includes('HTTP 404')) {

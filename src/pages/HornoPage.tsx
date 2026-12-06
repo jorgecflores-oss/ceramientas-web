@@ -10,7 +10,7 @@ import { matchPrograma } from '../utils/matchPrograma'
 import { feedbackBoton } from '../utils/feedback'
 import { STORAGE_KEYS } from '../utils/constants'
 import { calcularEstadoConexion } from '../utils/conexion'
-import { pasoActivo, pasosEfectivos, duracionMinutos, formatearDiaHora, mensajeErrorProgramado } from '../utils/programado'
+import { pasoActivo, pasosEfectivos, duracionMinutos, formatearDiaHora, esHoy, mensajeErrorProgramado } from '../utils/programado'
 import type { PuntoCurva, Programa } from '../types/horno'
 import { esProcesoActivo, esProgramaActivo } from '../types/horno'
 import { exportarInformeHorneada, exportarCurvaHorno, resolverProgramaDesdeHistorial } from '../utils/exportarInforme'
@@ -926,7 +926,12 @@ export function HornoPage() {
       {programadoInicioSeg > 0 && (
         <div className="mb-6 bg-amber-500/10 border border-amber-500/60 rounded-2xl px-4 py-3">
           <p className="text-sm font-semibold text-amber-400">⏰ Inicio programado</p>
-          <p className="text-sm text-white mt-1">{nombreAgendado} — {formatearDiaHora(programadoInicioSeg * 1000)}</p>
+          <p className="text-sm text-white mt-1">
+            {nombreAgendado} —{' '}
+            {esHoy(programadoInicioSeg * 1000)
+              ? formatearDiaHora(programadoInicioSeg * 1000)
+              : <span className="font-semibold text-amber-400 uppercase">{formatearDiaHora(programadoInicioSeg * 1000)}</span>}
+          </p>
           {finAgendadoMs !== null && (
             <p className="text-xs text-neutral-400 mt-1">Fin estimado: {formatearDiaHora(finAgendadoMs)}</p>
           )}
