@@ -6,7 +6,7 @@ import { publicarComando } from '../services/mqttService'
 import { STORAGE_KEYS } from '../utils/constants'
 import { esProgramaActivo, esProcesoActivo } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
-import { useGuardaHorneada, MSG_HORNEADA_EN_CURSO } from '../utils/guardaHorneada'
+import { useGuardaHorneada, MSG_HORNEADA_EN_CURSO, MSG_PROGRAMA_EN_MARCHA } from '../utils/guardaHorneada'
 import {
   CURVAS_CONO, conosDeCurva, conoDeTemperatura, tempDeCono, buscarCono, leerCurvaCono, guardarCurvaCono,
   type CurvaCono,
@@ -106,7 +106,11 @@ export function ProgramasPage() {
   const setProgramas = useHornoStore(s => s.setProgramas)
   const setEstado = useHornoStore(s => s.setEstado)
   // programadoInicio sale del hook: el del store queda congelado fuera de la pantalla Horno
-  const { enCurso, programadoInicio, leer, anotarProgramado, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
+  const {
+    enCurso, guardaSelectiva, programadoInicio, leer, anotarProgramado, puedeEscribir, puedeEscribirPrograma,
+  } = useGuardaHorneada(horno?.hornoId)
+  // Crear va a un slot libre: nunca es el programa en marcha
+  const puedeCrear = !enCurso || guardaSelectiva
   // Inicio programado: el firmware sin soporte no manda pi/programadoInicio
   const soporteProgramado = useHornoStore(s => horno ? s.estados[horno.hornoId]?.programadoInicio !== undefined : false)
   const [cargando, setCargando] = useState(false)
@@ -173,6 +177,15 @@ export function ProgramasPage() {
     if (horno?.hornoId) {
       localStorage.setItem(STORAGE_KEYS.PROGRAMAS_CACHE(horno.hornoId), JSON.stringify(nuevos))
     }
+  }
+
+  // Guarda al click de guardar y borrar: misma regla que los botones, con el estado de este momento
+  function puedeModificar(idx: number, preguntaOffline: string, msgEnCurso: string): boolean {
+    return puedeEscribir(
+      preguntaOffline,
+      guardaSelectiva ? MSG_PROGRAMA_EN_MARCHA : msgEnCurso,
+      () => !puedeEscribirPrograma(idx),
+    )
   }
 
   async function ejecutar(idx: number) {
@@ -281,7 +294,7 @@ export function ProgramasPage() {
 
   async function borrarPrograma(idx: number) {
     if (!horno?.hornoId) return
-    if (!puedeEscribir(PREGUNTA_BORRAR_OFFLINE, MSG_BORRAR_EN_CURSO)) {
+    if (!puedeModificar(idx, PREGUNTA_BORRAR_OFFLINE, MSG_BORRAR_EN_CURSO)) {
       setConfirmarBorrar(null)
       return
     }
@@ -309,7 +322,7 @@ export function ProgramasPage() {
       alert(`Temperatura inválida: ${invalido.temperatura}°C (rango 30–1260°C)`)
       return
     }
-    if (!puedeEscribir(PREGUNTA_GUARDAR_OFFLINE)) return
+    if (!puedeModificar(editPasos.idx, PREGUNTA_GUARDAR_OFFLINE, MSG_HORNEADA_EN_CURSO)) return
     feedbackBoton()
     setGuardandoPasos(true)
     try {
@@ -383,7 +396,7 @@ export function ProgramasPage() {
     }
     const slot = slotLibre()
     if (slot === null) { alert('No hay slots disponibles (máximo 40 programas)'); return }
-    if (!puedeEscribir(PREGUNTA_GUARDAR_OFFLINE)) return
+    if (!puedeModificar(slot, PREGUNTA_GUARDAR_OFFLINE, MSG_HORNEADA_EN_CURSO)) return
     const pasosParaFirmware = normalizarSignosRampa(nuevoPrograma.pasos.map(p => ({ ...p, velocidad: Math.round(p.velocidad * 10) })))
     feedbackBoton()
     setGuardandoNuevo(true)
@@ -488,7 +501,7 @@ export function ProgramasPage() {
               if (slotLibre() === null) { alert('No hay slots disponibles (máximo 40 programas)'); return }
               setNuevoPrograma({ nombre: '', pasos: [{ velocidad: 1, temperatura: 600, tiempo: 0 }], velTexto: ['1.0'], conoModo: [false] })
             }}
-            disabled={enCurso}
+            disabled={!puedeCrear}
             className="px-4 py-2 bg-orange-500 hover:bg-orange-600 rounded-full text-sm font-semibold transition disabled:bg-neutral-800 disabled:text-neutral-500 disabled:cursor-not-allowed"
           >
             + Nuevo
@@ -499,7 +512,9 @@ export function ProgramasPage() {
 
         {enCurso && (
           <p className="text-sm text-amber-400 bg-amber-500/10 border border-amber-500/40 rounded-lg px-3 py-2 mb-3">
-            Horneada en curso: podés ver los programas, pero no guardarlos ni borrarlos.
+            {guardaSelectiva
+              ? 'Horneada en curso: podés crear y editar los demás programas, pero no el que se está ejecutando.'
+              : 'Horneada en curso: podés ver los programas, pero no guardarlos ni borrarlos.'}
           </p>
         )}
 
@@ -541,7 +556,7 @@ export function ProgramasPage() {
                         })
                         setUltimoPasoFocus(null)
                       }}
-                        disabled={enCurso}
+                        disabled={!puedeEscribirPrograma(p.idx)}
                         className="text-orange-500 hover:text-orange-400 transition shrink-0 disabled:text-neutral-600 disabled:cursor-not-allowed"
                         title="Editar programa"
                       >
@@ -559,7 +574,7 @@ export function ProgramasPage() {
                     </p>
                     <button
                       onClick={() => setConfirmarBorrar(p.idx)}
-                      disabled={enCurso}
+                      disabled={!puedeEscribirPrograma(p.idx)}
                       className="text-neutral-500 hover:text-red-400 transition p-1 mt-1 disabled:text-neutral-600 disabled:grayscale disabled:opacity-40 disabled:cursor-not-allowed"
                       title="Borrar programa"
                     >
@@ -732,7 +747,9 @@ export function ProgramasPage() {
             <p className="text-sm text-neutral-400 mb-6">
               {programas[confirmarBorrar]?.nombre ?? `Programa ${confirmarBorrar}`} — esta acción no se puede deshacer.
             </p>
-            {enCurso && <p className="text-sm text-amber-400 mb-3">{MSG_BORRAR_EN_CURSO}</p>}
+            {!puedeEscribirPrograma(confirmarBorrar) && (
+              <p className="text-sm text-amber-400 mb-3">{guardaSelectiva ? MSG_PROGRAMA_EN_MARCHA : MSG_BORRAR_EN_CURSO}</p>
+            )}
             <div className="flex gap-2">
               <button
                 onClick={() => setConfirmarBorrar(null)}
@@ -742,7 +759,7 @@ export function ProgramasPage() {
               </button>
               <button
                 onClick={() => borrarPrograma(confirmarBorrar)}
-                disabled={enCurso}
+                disabled={!puedeEscribirPrograma(confirmarBorrar)}
                 className="flex-1 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg font-semibold transition active:scale-95 duration-75"
               >
                 Borrar
@@ -851,7 +868,7 @@ export function ProgramasPage() {
               )}
             </div>
 
-            {enCurso && <p className="text-sm text-amber-400 mb-3">{MSG_HORNEADA_EN_CURSO}</p>}
+            {!puedeCrear && <p className="text-sm text-amber-400 mb-3">{MSG_HORNEADA_EN_CURSO}</p>}
 
             <div className="flex gap-2">
               <button
@@ -863,7 +880,7 @@ export function ProgramasPage() {
               </button>
               <button
                 onClick={guardarNuevo}
-                disabled={guardandoNuevo || enCurso}
+                disabled={guardandoNuevo || !puedeCrear}
                 className="flex-1 py-2.5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-xl font-semibold transition active:scale-95 duration-75"
               >
                 {guardandoNuevo ? 'Guardando...' : 'Crear'}
@@ -972,7 +989,9 @@ export function ProgramasPage() {
               )}
             </div>
 
-            {enCurso && <p className="text-sm text-amber-400 mb-3">{MSG_HORNEADA_EN_CURSO}</p>}
+            {!puedeEscribirPrograma(editPasos.idx) && (
+              <p className="text-sm text-amber-400 mb-3">{guardaSelectiva ? MSG_PROGRAMA_EN_MARCHA : MSG_HORNEADA_EN_CURSO}</p>
+            )}
 
             <div className="flex gap-2">
               <button
@@ -984,7 +1003,7 @@ export function ProgramasPage() {
               </button>
               <button
                 onClick={guardarPasos}
-                disabled={guardandoPasos || enCurso}
+                disabled={guardandoPasos || !puedeEscribirPrograma(editPasos.idx)}
                 className="flex-1 py-2.5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-xl font-semibold transition active:scale-95 duration-75"
               >
                 {guardandoPasos ? 'Guardando...' : 'Guardar'}

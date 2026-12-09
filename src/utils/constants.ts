@@ -8,6 +8,9 @@ export const OTA_VERSION_URL = 'https://raw.githubusercontent.com/jorgecflores-o
 export const OTA_BIN_URL = (version: string) =>
   `https://github.com/jorgecflores-oss/ceramientas-firmware/releases/download/v${version}/firmware.bin`
 
+// Primer firmware que, con horneada en curso, guarda otros programas sin pisar el que está corriendo
+export const FW_MIN_GUARDA_SELECTIVA = '3.6.10'
+
 // VAPID público (generado 2026-07-15). Privado vive en Cloudflare Worker secrets.
 export const VAPID_PUBLIC_KEY = 'BGUC52Lo3tmFLwjQYhTRVSBOuF6YS6JqXCLtpZo_EOxYMlrtrX-pPZutglY_VAly6pg3sOmdVhZ_1BHVnMjQn4k'
 // URL del servidor push — completar cuando esté deployado (Cloudflare o Fly.io)
