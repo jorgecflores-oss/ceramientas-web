@@ -6,6 +6,7 @@ import { OTA_BIN_URL, STORAGE_KEYS } from '../utils/constants'
 import { publicarComando } from '../services/mqttService'
 import { AP_IP } from '../utils/constants'
 import { feedbackBoton } from '../utils/feedback'
+import { useGuardaHorneada } from '../utils/guardaHorneada'
 import type { ConfigHorno, LimitesConfig } from '../types/horno'
 
 // Límites de firmware anterior a v3.6.0 (no manda "limites" en /config).
@@ -128,6 +129,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   const quitarHorno = useHornoStore(s => s.quitarHorno)
   const setHorno = useHornoStore(s => s.setHorno)
   const setProgramas = useHornoStore(s => s.setProgramas)
+  const { enCurso, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
 
   const [potencia, setPotencia] = useState('')
   const [factura, setFactura] = useState('')
@@ -291,6 +293,8 @@ export function ConfigPage({ onAgregarHorno }: Props) {
 
   async function restaurarPredefinidos() {
     if (!horno?.hornoId) return
+    // El firmware genera los predefinidos sobre los pasos vivos en RAM: misma guarda que guardar
+    if (!puedeEscribir('Sin respuesta reciente del horno. Si hay una horneada en curso, restaurar puede cambiarle el programa a mitad de la cocción. ¿Restaurar igual?')) return
     feedbackBoton()
     setRestaurando(true)
     const hornoId = horno.hornoId
@@ -725,13 +729,15 @@ export function ConfigPage({ onAgregarHorno }: Props) {
 
               <button
                 onClick={restaurarPredefinidos}
-                disabled={restaurando}
-                className={`w-full flex items-center gap-4 py-3 border-b border-neutral-800 transition ${restaurando ? 'opacity-50 cursor-not-allowed' : 'hover:bg-neutral-800 rounded-xl'}`}
+                disabled={restaurando || enCurso}
+                className={`w-full flex items-center gap-4 py-3 border-b border-neutral-800 transition ${restaurando || enCurso ? 'opacity-50 cursor-not-allowed' : 'hover:bg-neutral-800 rounded-xl'}`}
               >
                 <span className="text-2xl">↺</span>
                 <div className="flex-1 text-left">
                   <p className="text-white text-sm font-semibold">Restaurar predefinidos</p>
-                  <p className="text-xs text-neutral-500 mt-0.5">Recupera los 4 programas originales, si los borraste</p>
+                  <p className="text-xs text-neutral-500 mt-0.5">
+                    {enCurso ? 'No disponible con una horneada en curso' : 'Recupera los 4 programas originales, si los borraste'}
+                  </p>
                 </div>
                 <span className="text-neutral-600">›</span>
               </button>

@@ -3,6 +3,9 @@ import type { Paso, PuntoCurva } from '../types/horno'
 const pasoActivo = (p: Paso): boolean =>
   p.velocidad !== 0 || p.temperatura !== 0 || p.tiempo !== 0
 
+// Misma tolerancia que toleranciaTemp del firmware
+const TOLERANCIA_TEMP = 2
+
 export function calcularCurvaTeorica(
   pasos: Paso[],
   tempInicio: number,
@@ -14,8 +17,16 @@ export function calcularCurvaTeorica(
 
   puntos.push({ t, temp: tempActual })
 
-  for (const paso of pasos) {
-    if (!pasoActivo(paso)) continue
+  // Arranque en caliente: el firmware saltea las etapas iniciales ya cumplidas
+  // (calcularPasoParaTemperatura). Se corta en la primera que no se saltea.
+  const activos = pasos.filter(pasoActivo)
+  const primerPendiente = activos.findIndex(p => !(p.temperatura > 0 && (p.velocidad >= 0
+    ? tempInicio >= p.temperatura - TOLERANCIA_TEMP
+    : tempInicio <= p.temperatura + TOLERANCIA_TEMP)))
+  // Todas cumplidas: queda solo la última
+  const pendientes = primerPendiente === -1 ? activos.slice(-1) : activos.slice(primerPendiente)
+
+  for (const paso of pendientes) {
     const velPorMin = Math.abs(paso.velocidad) / 10
     const delta = paso.temperatura - tempActual
 

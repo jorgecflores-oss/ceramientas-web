@@ -7,6 +7,7 @@ import { STORAGE_KEYS } from '../utils/constants'
 import { calcularEstadoConexion } from '../utils/conexion'
 import { esProgramaActivo, esProcesoActivo } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
+import { useGuardaHorneada, MSG_HORNEADA_EN_CURSO } from '../utils/guardaHorneada'
 import {
   CURVAS_CONO, conosDeCurva, conoDeTemperatura, tempDeCono, buscarCono, leerCurvaCono, guardarCurvaCono,
   type CurvaCono,
@@ -36,6 +37,8 @@ function normalizarSignosRampa(pasos: Paso[]): Paso[] {
 }
 
 const formatVel = (v: number) => `${(v / 10).toFixed(1)}°C/min`
+
+const PREGUNTA_GUARDAR_OFFLINE = 'Sin respuesta reciente del horno. Si hay una horneada en curso, guardar puede cambiarle el programa a mitad de la cocción. ¿Guardar igual?'
 
 // Traduce el error de postPrograma a un mensaje real para el usuario.
 // "nombre requerido" con nombre válido (1–19 chars) = firmware ≤ 3.6.0 con bug de extractStr en /req MQTT.
@@ -99,6 +102,7 @@ export function ProgramasPage() {
   const programas = useHornoStore(s => s.programas)
   const setProgramas = useHornoStore(s => s.setProgramas)
   const setEstado = useHornoStore(s => s.setEstado)
+  const { enCurso, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
   // Inicio programado: el firmware sin soporte no manda pi/programadoInicio
   const soporteProgramado = useHornoStore(s => horno ? s.estados[horno.hornoId]?.programadoInicio !== undefined : false)
   const programadoInicio = useHornoStore(s => horno ? s.estados[horno.hornoId]?.programadoInicio ?? 0 : 0)
@@ -294,6 +298,7 @@ export function ProgramasPage() {
       alert(`Temperatura inválida: ${invalido.temperatura}°C (rango 30–1260°C)`)
       return
     }
+    if (!puedeEscribir(PREGUNTA_GUARDAR_OFFLINE)) return
     feedbackBoton()
     setGuardandoPasos(true)
     try {
@@ -367,6 +372,7 @@ export function ProgramasPage() {
     }
     const slot = slotLibre()
     if (slot === null) { alert('No hay slots disponibles (máximo 40 programas)'); return }
+    if (!puedeEscribir(PREGUNTA_GUARDAR_OFFLINE)) return
     const pasosParaFirmware = normalizarSignosRampa(nuevoPrograma.pasos.map(p => ({ ...p, velocidad: Math.round(p.velocidad * 10) })))
     feedbackBoton()
     setGuardandoNuevo(true)
@@ -478,6 +484,12 @@ export function ProgramasPage() {
         </header>
 
         <SelectorHorno />
+
+        {enCurso && (
+          <p className="text-sm text-amber-400 bg-amber-500/10 border border-amber-500/40 rounded-lg px-3 py-2 mb-3">
+            Horneada en curso: podés ver los programas, pero no guardarlos.
+          </p>
+        )}
 
         {cargando && <p className="text-center text-neutral-500 py-8">Cargando...</p>}
         {error && (
@@ -821,6 +833,8 @@ export function ProgramasPage() {
               )}
             </div>
 
+            {enCurso && <p className="text-sm text-amber-400 mb-3">{MSG_HORNEADA_EN_CURSO}</p>}
+
             <div className="flex gap-2">
               <button
                 onClick={() => setNuevoPrograma(null)}
@@ -831,7 +845,7 @@ export function ProgramasPage() {
               </button>
               <button
                 onClick={guardarNuevo}
-                disabled={guardandoNuevo}
+                disabled={guardandoNuevo || enCurso}
                 className="flex-1 py-2.5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-xl font-semibold transition active:scale-95 duration-75"
               >
                 {guardandoNuevo ? 'Guardando...' : 'Crear'}
@@ -940,6 +954,8 @@ export function ProgramasPage() {
               )}
             </div>
 
+            {enCurso && <p className="text-sm text-amber-400 mb-3">{MSG_HORNEADA_EN_CURSO}</p>}
+
             <div className="flex gap-2">
               <button
                 onClick={() => setEditPasos(null)}
@@ -950,7 +966,7 @@ export function ProgramasPage() {
               </button>
               <button
                 onClick={guardarPasos}
-                disabled={guardandoPasos}
+                disabled={guardandoPasos || enCurso}
                 className="flex-1 py-2.5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-xl font-semibold transition active:scale-95 duration-75"
               >
                 {guardandoPasos ? 'Guardando...' : 'Guardar'}
