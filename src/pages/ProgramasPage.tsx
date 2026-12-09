@@ -488,7 +488,8 @@ export function ProgramasPage() {
               if (slotLibre() === null) { alert('No hay slots disponibles (máximo 40 programas)'); return }
               setNuevoPrograma({ nombre: '', pasos: [{ velocidad: 1, temperatura: 600, tiempo: 0 }], velTexto: ['1.0'], conoModo: [false] })
             }}
-            className="px-4 py-2 bg-orange-500 hover:bg-orange-600 rounded-full text-sm font-semibold transition"
+            disabled={enCurso}
+            className="px-4 py-2 bg-orange-500 hover:bg-orange-600 rounded-full text-sm font-semibold transition disabled:bg-neutral-800 disabled:text-neutral-500 disabled:cursor-not-allowed"
           >
             + Nuevo
           </button>
@@ -540,7 +541,8 @@ export function ProgramasPage() {
                         })
                         setUltimoPasoFocus(null)
                       }}
-                        className="text-orange-500 hover:text-orange-400 transition shrink-0"
+                        disabled={enCurso}
+                        className="text-orange-500 hover:text-orange-400 transition shrink-0 disabled:text-neutral-600 disabled:cursor-not-allowed"
                         title="Editar programa"
                       >
                         ✎
@@ -557,7 +559,8 @@ export function ProgramasPage() {
                     </p>
                     <button
                       onClick={() => setConfirmarBorrar(p.idx)}
-                      className="text-neutral-500 hover:text-red-400 transition p-1 mt-1"
+                      disabled={enCurso}
+                      className="text-neutral-500 hover:text-red-400 transition p-1 mt-1 disabled:text-neutral-600 disabled:grayscale disabled:opacity-40 disabled:cursor-not-allowed"
                       title="Borrar programa"
                     >
                       🗑
@@ -585,16 +588,18 @@ export function ProgramasPage() {
                 <div className="flex gap-2">
                   <button
                     onClick={() => ejecutar(p.idx)}
-                    className="flex-1 py-2 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500 rounded-lg text-orange-500 font-semibold transition active:scale-95 duration-75"
+                    disabled={enCurso}
+                    className="flex-1 py-2 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500 rounded-lg text-orange-500 font-semibold transition active:scale-95 duration-75 disabled:bg-neutral-800 disabled:border-neutral-700 disabled:text-neutral-500 disabled:cursor-not-allowed disabled:active:scale-100"
                   >
-                    🔥 Ejecutar
+                    <span className={enCurso ? 'grayscale opacity-50' : undefined}>🔥</span> Ejecutar
                   </button>
                   {soporteProgramado && (
                     <button
                       onClick={() => abrirProgramar(p.idx, p.nombre)}
-                      className="flex-1 py-2 border border-neutral-700 hover:bg-neutral-800 rounded-lg text-neutral-300 font-semibold transition active:scale-95 duration-75"
+                      disabled={enCurso}
+                      className="flex-1 py-2 border border-neutral-700 hover:bg-neutral-800 rounded-lg text-neutral-300 font-semibold transition active:scale-95 duration-75 disabled:bg-neutral-800 disabled:text-neutral-500 disabled:cursor-not-allowed disabled:active:scale-100"
                     >
-                      ⏰ Programar
+                      <span className={enCurso ? 'grayscale opacity-50' : undefined}>⏰</span> Programar
                     </button>
                   )}
                 </div>
