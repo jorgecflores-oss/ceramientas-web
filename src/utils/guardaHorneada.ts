@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useHornoStore } from '../store/hornoStore'
 import { suscribirEstado } from '../services/mqttService'
 import { calcularEstadoConexion } from './conexion'
-import { esProgramaActivo } from '../types/horno'
+import { esProgramaActivo, esProcesoActivo } from '../types/horno'
 
 // Guardar un programa (o restaurar predefinidos) con horneada en curso pisa los pasos vivos en la
 // RAM del equipo, en todas las versiones de firmware: el horno cambia de programa a mitad de horneada.
@@ -35,6 +35,8 @@ export function useGuardaHorneada(hornoId: string | undefined) {
 
   const actual = vivo && vivo.hornoId === hornoId ? vivo : null
   const enCurso = esProgramaActivo(actual ? actual.estado : estadoStore)
+  // Incluye Conexión Directa: para lo que reinicia el equipo
+  const enProceso = esProcesoActivo(actual ? actual.estado : estadoStore)
   const programadoInicio = (actual ? actual.programadoInicio : programadoStore) ?? 0
 
   // Lectura al momento del click (no la del último render). Lo escuchado en esta pestaña manda
@@ -64,15 +66,19 @@ export function useGuardaHorneada(hornoId: string | undefined) {
 
   // Se llama justo antes de escribir en el equipo. false = no enviar nada.
   // Con LED Offline no se sabe qué está haciendo el horno: se pregunta con el texto recibido.
-  function puedeEscribir(preguntaOffline: string, msgEnCurso = MSG_HORNEADA_EN_CURSO): boolean {
+  function puedeEscribir(
+    preguntaOffline: string,
+    msgEnCurso = MSG_HORNEADA_EN_CURSO,
+    ocupado: (estado?: string | null) => boolean = esProgramaActivo,
+  ): boolean {
     if (!hornoId) return false
     const { estado, conexion } = leer()
-    if (esProgramaActivo(estado)) {
+    if (ocupado(estado)) {
       alert(msgEnCurso)
       return false
     }
     return conexion !== 'offline' || confirm(preguntaOffline)
   }
 
-  return { enCurso, programadoInicio, leer, anotarProgramado, puedeEscribir }
+  return { enCurso, enProceso, programadoInicio, leer, anotarProgramado, puedeEscribir }
 }

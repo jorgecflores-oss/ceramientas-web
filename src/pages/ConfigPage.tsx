@@ -7,6 +7,7 @@ import { publicarComando } from '../services/mqttService'
 import { AP_IP } from '../utils/constants'
 import { feedbackBoton } from '../utils/feedback'
 import { useGuardaHorneada } from '../utils/guardaHorneada'
+import { esProcesoActivo } from '../types/horno'
 import type { ConfigHorno, LimitesConfig } from '../types/horno'
 
 // Límites de firmware anterior a v3.6.0 (no manda "limites" en /config).
@@ -18,6 +19,10 @@ const LIMITES_LEGACY: LimitesConfig = {
 }
 
 const fmt = (n: number) => n.toLocaleString('es-AR')
+
+// Instalar firmware reinicia el equipo: corta la horneada (por URL directa el firmware no la frena)
+const MSG_FIRMWARE_EN_CURSO = 'Hay una horneada en curso. No se puede instalar firmware ahora.'
+const PREGUNTA_FIRMWARE_OFFLINE = 'Sin respuesta reciente del horno. Si hay una horneada en curso, instalar firmware reinicia el equipo y la corta. ¿Instalar igual?'
 
 // Nombre del horno: el firmware acepta 1–19 bytes y no admite '"' ni '\\' (rompen JSON armado a mano).
 const NOMBRE_MAX_BYTES = 19
@@ -129,7 +134,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   const quitarHorno = useHornoStore(s => s.quitarHorno)
   const setHorno = useHornoStore(s => s.setHorno)
   const setProgramas = useHornoStore(s => s.setProgramas)
-  const { enCurso, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
+  const { enCurso, enProceso, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
 
   const [potencia, setPotencia] = useState('')
   const [factura, setFactura] = useState('')
@@ -410,6 +415,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
 
   async function instalarUrlDirecta() {
     if (!horno?.hornoId || !urlRescate.trim()) return
+    if (!puedeEscribir(PREGUNTA_FIRMWARE_OFFLINE, MSG_FIRMWARE_EN_CURSO, esProcesoActivo)) return
     feedbackBoton()
     setEnviandoUrlRescate(true)
     try {
@@ -426,6 +432,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
 
   async function iniciarOTA() {
     if (!horno?.hornoId) return
+    if (!puedeEscribir(PREGUNTA_FIRMWARE_OFFLINE, MSG_FIRMWARE_EN_CURSO, esProcesoActivo)) return
     feedbackBoton()
     if (otaIntervalRef.current) clearInterval(otaIntervalRef.current)
     setOtaProgress(0)
@@ -681,14 +688,15 @@ export function ConfigPage({ onAgregarHorno }: Props) {
 
               <button
                 onClick={iniciarOTA}
-                disabled={otaStep !== null}
-                className={`w-full flex items-center gap-4 py-3 border-neutral-800 transition ${otaStep !== null ? 'opacity-50 cursor-not-allowed' : 'hover:bg-neutral-800 rounded-xl'} ${showUrlRescate ? '' : 'border-b'}`}
+                disabled={otaStep !== null || enProceso}
+                className={`w-full flex items-center gap-4 py-3 border-neutral-800 transition ${otaStep !== null || enProceso ? 'opacity-50 cursor-not-allowed' : 'hover:bg-neutral-800 rounded-xl'} ${showUrlRescate ? '' : 'border-b'}`}
               >
                 <span className="text-2xl">⬆️</span>
                 <div className="flex-1 text-left">
                   <p className="text-white text-sm font-semibold">Actualizar firmware</p>
                   <p className="text-xs text-neutral-500 mt-0.5">
-                    {versionFw ? `v${versionFw} instalada` : 'Instalar nueva versión OTA'}
+                    {enProceso ? 'No disponible con una horneada en curso'
+                      : versionFw ? `v${versionFw} instalada` : 'Instalar nueva versión OTA'}
                   </p>
                 </div>
                 <span className="text-neutral-600">›</span>
@@ -716,9 +724,10 @@ export function ConfigPage({ onAgregarHorno }: Props) {
                       rows={4}
                       className="w-full bg-neutral-800 text-white text-xs rounded-lg p-2 border border-neutral-700 resize-none"
                     />
+                    {enProceso && <p className="text-sm text-amber-400">{MSG_FIRMWARE_EN_CURSO}</p>}
                     <button
                       onClick={instalarUrlDirecta}
-                      disabled={enviandoUrlRescate || !urlRescate.trim()}
+                      disabled={enviandoUrlRescate || enProceso || !urlRescate.trim()}
                       className="bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white text-sm font-semibold py-2 rounded-xl transition"
                     >
                       {enviandoUrlRescate ? 'Enviando...' : 'Instalar'}

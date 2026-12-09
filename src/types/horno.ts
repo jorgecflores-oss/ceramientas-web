@@ -70,6 +70,8 @@ export interface Paso {
 export interface PuntoCurva {
   t: number
   temp: number
+  // Solo en la teórica de un arranque en caliente: marca el arranque real; lo anterior es reconstrucción
+  ancla?: boolean
 }
 
 export interface Programa {

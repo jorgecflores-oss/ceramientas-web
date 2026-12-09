@@ -400,7 +400,7 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
   // Con zoom activo, grilla completa de valores redondos para leer y comparar desvíos.
   const yTicks = useMemo(() => {
     if (!vista) {
-      const nodeTemps = hayTeoricoEf ? [...new Set(teoricoEf!.map(p => Math.round(p.temp)))] : []
+      const nodeTemps = hayTeoricoEf ? [...new Set(teoricoEf!.filter(p => !p.ancla).map(p => Math.round(p.temp)))] : []
       const all = [Math.round(yMin), ...nodeTemps, Math.round(yMax)]
       const sorted = [...new Set(all)].sort((a, b) => a - b)
       const deduped: number[] = []
@@ -444,7 +444,8 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
   }
 
   const sinDatos = puntosEfFilt.length === 0 && !hayTeoricoEf
-  const teoNodes = hayTeoricoEf ? teoricoEf! : []
+  // El punto de arranque en caliente no es un nodo del programa: sin círculo ni etiqueta
+  const teoNodes = hayTeoricoEf ? teoricoEf!.filter(p => !p.ancla) : []
   const clipId = `plot-${uid}`
 
   return (
@@ -463,6 +464,12 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
               <span className="inline-block w-4 h-0" style={{ borderTop: '2px dashed #64B5F6' }} />
               <span className="text-neutral-400">Teórica</span>
             </span>
+            {reconstruidoPath && (
+              <span className="flex items-center gap-1">
+                <span className="inline-block w-4 h-0" style={{ borderTop: '2px dashed #FF6B35' }} />
+                <span className="text-neutral-400">Sin datos</span>
+              </span>
+            )}
           </div>
         )}
       </div>

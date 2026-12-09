@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import type { EstadoMQTT, Horno, Programa, PuntoCurva } from '../types/horno'
 import { STORAGE_KEYS } from '../utils/constants'
-import { calcularCurvaTeorica } from '../utils/curvaTeorica'
+import { calcularCurvaPrograma } from '../utils/curvaTeorica'
 
 const CAPACIDAD_PROGRAMAS = 44
 
@@ -625,7 +625,7 @@ export const useHornoStore = create<HornoState>((set, get) => ({
     const programa = s.programasActivos[hornoId] ?? null
     const tempInicio = s.tempIniciosMap[hornoId] ?? null
     if (programa && tempInicio !== null) {
-      const puntos = calcularCurvaTeorica(programa.pasos, tempInicio, ancla)
+      const puntos = calcularCurvaPrograma(programa.pasos, tempInicio, ancla)
       const puntosTeoricosMap = { ...get().puntosTeoricosMap, [hornoId]: puntos }
       set({ puntosTeoricosMap, ...(esActivo ? { puntosTeoricos: puntos, tInicio: ancla } : {}) })
     }
@@ -811,7 +811,7 @@ export const useHornoStore = create<HornoState>((set, get) => ({
     if (!raw) return
     try {
       const ancla = JSON.parse(raw) as AnclaStorage
-      const puntos = calcularCurvaTeorica(
+      const puntos = calcularCurvaPrograma(
         ancla.programa.pasos,
         ancla.tempInicio,
         ancla.timestampInicio
@@ -885,7 +885,7 @@ export const useHornoStore = create<HornoState>((set, get) => ({
               programasActivos[id] = ancla.programa
               tIniciosMap[id] = ancla.timestampInicio
               tempIniciosMap[id] = ancla.tempInicio
-              puntosTeoricosMap[id] = calcularCurvaTeorica(
+              puntosTeoricosMap[id] = calcularCurvaPrograma(
                 ancla.programa.pasos,
                 ancla.tempInicio,
                 ancla.timestampInicio
@@ -962,7 +962,7 @@ export const useHornoStore = create<HornoState>((set, get) => ({
         programasActivos[id] = ancla.programa
         tIniciosMap[id] = ancla.timestampInicio
         tempIniciosMap[id] = ancla.tempInicio
-        puntosTeoricosMap[id] = calcularCurvaTeorica(
+        puntosTeoricosMap[id] = calcularCurvaPrograma(
           ancla.programa.pasos,
           ancla.tempInicio,
           ancla.timestampInicio

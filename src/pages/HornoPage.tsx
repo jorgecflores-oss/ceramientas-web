@@ -5,7 +5,7 @@ import { suscribirEstado, suscribirNotif, suscribirCurvaMeta, suscribirOnline, p
 import { postComando, getProgramas, getConfig, getEstado, getCurva, refreshIPCache, paginarCurvaCompleta, getEventos, postHora, deleteProgramado } from '../services/hornoService'
 import { CurvaGrafico } from '../components/CurvaGrafico'
 import { SelectorHorno } from '../components/SelectorHorno'
-import { calcularCurvaTeorica } from '../utils/curvaTeorica'
+import { calcularCurvaPrograma } from '../utils/curvaTeorica'
 import { matchPrograma } from '../utils/matchPrograma'
 import { feedbackBoton } from '../utils/feedback'
 import { STORAGE_KEYS } from '../utils/constants'
@@ -588,7 +588,7 @@ export function HornoPage() {
         tempFinal: ultimoPaso ? ultimoPaso.t : undefined,
         pasos: meta.pasos.map(p => ({ velocidad: p.v, temperatura: p.t, tiempo: p.d }))
       }
-      const puntos = calcularCurvaTeorica(prog.pasos, tempAncla, tAncla)
+      const puntos = calcularCurvaPrograma(prog.pasos, tempAncla, tAncla)
       setCurvaTeorica(prog, puntos, tAncla, tempAncla)
       return true
     }
@@ -690,7 +690,7 @@ export function HornoPage() {
     const aplicarCurva = (progs: typeof programas) => {
       const match = matchPrograma(progs, etapaTotal, etapa, tempObj)
       if (!match) return
-      const puntos = calcularCurvaTeorica(match.pasos, tempAncla, tAncla)
+      const puntos = calcularCurvaPrograma(match.pasos, tempAncla, tAncla)
       setCurvaTeorica(match, puntos, tAncla, tempAncla)
     }
 

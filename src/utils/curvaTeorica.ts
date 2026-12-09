@@ -5,6 +5,8 @@ const pasoActivo = (p: Paso): boolean =>
 
 // Misma tolerancia que toleranciaTemp del firmware
 const TOLERANCIA_TEMP = 2
+// Temperatura de partida supuesta para dibujar el tramo previo a un arranque en caliente
+const TEMP_BASE = 20
 
 // Regla de salto del firmware (calcularPasoParaTemperatura): arrancando en caliente, las etapas
 // iniciales ya cumplidas no se ejecutan. Devuelve el índice en `pasos` de la primera que sí; si
@@ -67,14 +69,34 @@ export function calcularCurvaTeorica(
   return puntos
 }
 
+// Teórica que se muestra: el programa completo. En arranque en caliente se antepone, desde 20 °C,
+// el tramo que el horno ya tenía cumplido. De `tAncla` en adelante es igual a calcularCurvaTeorica
+// (lo que ejecuta el firmware) y su primer punto lleva `ancla`. Sin salto devuelve esa misma curva.
+export function calcularCurvaPrograma(pasos: Paso[], tempInicio: number, tAncla: number): PuntoCurva[] {
+  const desdeArranque = calcularCurvaTeorica(pasos, tempInicio, tAncla)
+  if (primerPasoPendiente(pasos, tempInicio) <= pasos.findIndex(pasoActivo)) return desdeArranque
+  const t0 = calcularT0Virtual(pasos, tempInicio, tAncla, TEMP_BASE)
+  // Margen de 1 s: el redondeo de t0 no debe duplicar el punto del ancla
+  const previos = calcularCurvaTeorica(pasos, TEMP_BASE, t0, false).filter(p => p.t < tAncla - 1000)
+  if (previos.length === 0) return desdeArranque
+  const [arranque, ...resto] = desdeArranque
+  return [...previos, { ...arranque, ancla: true }, ...resto]
+}
+
+// Recorta el tramo antepuesto por calcularCurvaPrograma: queda la curva desde el arranque real
+export function curvaDesdeArranque(puntos: PuntoCurva[]): PuntoCurva[] {
+  const i = puntos.findIndex(p => p.ancla)
+  return i > 0 ? puntos.slice(i) : puntos
+}
+
 export function calcularT0Virtual(
   pasos: Paso[],
   tempActual: number,
   tInicio: number,
-  tempBase = 20
+  tempBase = TEMP_BASE
 ): number {
   if (tempActual <= tempBase) return tInicio
-  const curvaRel = calcularCurvaTeorica(pasos, tempBase, 0)
+  const curvaRel = calcularCurvaTeorica(pasos, tempBase, 0, false)
   if (curvaRel.length < 2) return tInicio
 
   for (let i = 1; i < curvaRel.length; i++) {

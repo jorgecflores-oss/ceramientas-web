@@ -2,7 +2,7 @@ import type { Paso } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { getHistorial } from '../services/historialService'
 import { getProgramas } from '../services/hornoService'
-import { calcularCurvaTeorica, primerPasoPendiente } from './curvaTeorica'
+import { calcularCurvaTeorica, primerPasoPendiente, curvaDesdeArranque } from './curvaTeorica'
 import { bloqueEventos, lineaMinuto0 } from './preparaExport'
 import type { ExtraExport } from './preparaExport'
 
@@ -348,7 +348,11 @@ export async function resolverProgramaDesdeHistorial(hornoId: string, snap: Snap
 }
 
 export function exportarInformeHorneada(snapshotEntrada: SnapshotInforme, extra?: ExtraExport) {
-  const snapshot = ajustarVentana(snapshotEntrada)
+  // El informe mide desde el arranque real: fuera el tramo que la pantalla antepone en arranque en caliente
+  const snapshot = ajustarVentana({
+    ...snapshotEntrada,
+    puntosTeoricos: curvaDesdeArranque(snapshotEntrada.puntosTeoricos),
+  })
   const prog = snapshot.programa
   const fecha = fechaISO(snapshot.tInicio)
   const nombreArchivo = `horneada_${fecha}_${slug(prog?.nombre ?? 'programa')}.txt`
