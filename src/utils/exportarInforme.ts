@@ -2,7 +2,7 @@ import type { Paso } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { getHistorial } from '../services/historialService'
 import { getProgramas } from '../services/hornoService'
-import { calcularCurvaTeorica } from './curvaTeorica'
+import { calcularCurvaTeorica, primerPasoPendiente } from './curvaTeorica'
 import { bloqueEventos, lineaMinuto0 } from './preparaExport'
 import type { ExtraExport } from './preparaExport'
 
@@ -18,6 +18,8 @@ export type SnapshotInforme = Snapshot & {
   ventanaParcial?: boolean
   // La temperatura de inicio registrada por el equipo no coincide con el primer dato real
   avisoTempInicio?: string
+  // Los pasos previos a pasoInicial no se ejecutaron: el horno arranco ya por encima de ellos
+  arranqueCaliente?: boolean
 }
 
 // Texto comun de los dos exports: datos incompletos y lectura del bloque EVENTOS
@@ -233,7 +235,19 @@ function ajustarVentana(snapshot: SnapshotInforme): SnapshotInforme {
   const primero = h[0]
   const difTemp = Math.abs(primero.temp - origen.temp)
   const difMin = (primero.t - origen.t) / 60000
-  if (difTemp <= 15 && difMin <= 10) return snapshot
+  if (difTemp <= 15 && difMin <= 10) {
+    // Datos desde el arranque. En caliente el equipo saltea las etapas ya cumplidas: no medirlas.
+    const pasoInicial = primerPasoPendiente(prog.pasos, origen.temp)
+    if (pasoInicial <= prog.pasos.findIndex(pasoActivo)) return snapshot
+    return {
+      ...snapshot,
+      pasoInicial,
+      anclaT: origen.t,
+      anclaTemp: origen.temp,
+      arranqueCaliente: true,
+      puntosTeoricos: calcularCurvaTeorica(prog.pasos.slice(pasoInicial), origen.temp, origen.t, false),
+    }
+  }
   const alineado = alinearInicioPrograma(prog.pasos, h) ?? { pasoInicial: 0, anclaT: primero.t, anclaTemp: primero.temp }
   const aviso = difTemp > 15
     ? `AVISO: la temperatura de inicio registrada por el equipo (${Math.round(origen.temp)} C) no coincide con el primer dato real (${Math.round(primero.temp)} C); pudo pisarse por un arranque nuevo. Se uso el primer dato real como inicio de la ventana.`
@@ -243,7 +257,7 @@ function ajustarVentana(snapshot: SnapshotInforme): SnapshotInforme {
     ...alineado,
     ventanaParcial: true,
     avisoTempInicio: aviso,
-    puntosTeoricos: calcularCurvaTeorica(prog.pasos.slice(alineado.pasoInicial), alineado.anclaTemp, alineado.anclaT),
+    puntosTeoricos: calcularCurvaTeorica(prog.pasos.slice(alineado.pasoInicial), alineado.anclaTemp, alineado.anclaT, false),
   }
 }
 
@@ -321,7 +335,7 @@ export async function resolverProgramaDesdeHistorial(hornoId: string, snap: Snap
     const tempInicio = snap.historialTemp[0].temp
     const alineado = alinearInicioPrograma(prog.pasos, snap.historialTemp)
     const puntos = alineado
-      ? calcularCurvaTeorica(prog.pasos.slice(alineado.pasoInicial), alineado.anclaTemp, alineado.anclaT)
+      ? calcularCurvaTeorica(prog.pasos.slice(alineado.pasoInicial), alineado.anclaTemp, alineado.anclaT, false)
       : calcularCurvaTeorica(prog.pasos, tempInicio, snap.tInicio)
     return {
       ...snap, modo: 'programa', programa: prog, puntosTeoricos: puntos, programaDesdeHistorial: true,
@@ -402,7 +416,9 @@ Contenido del PDF:
     }
     const pIni = snapshot.pasoInicial ?? 0
     if (snapshot.avisoTempInicio) tablaPrograma += `${snapshot.avisoTempInicio}\n`
-    if ((pIni > 0 || snapshot.ventanaParcial) && snapshot.historialTemp.length > 0) {
+    if (snapshot.arranqueCaliente) {
+      tablaPrograma += `AVISO: arranque en caliente a ${Math.round(snapshot.anclaTemp ?? 0)} C. El equipo salteo ${pIni === 1 ? 'el paso 1' : `los pasos 1 a ${pIni}`} porque ya estaba${pIni === 1 ? '' : 'n'} cumplido${pIni === 1 ? '' : 's'}. El analisis cubre desde el paso ${pIni + 1}.\n`
+    } else if ((pIni > 0 || snapshot.ventanaParcial) && snapshot.historialTemp.length > 0) {
       const h = snapshot.historialTemp
       const minCubiertos = Math.round((h[h.length - 1].t - h[0].t) / 60000)
       tablaPrograma += pIni > 0

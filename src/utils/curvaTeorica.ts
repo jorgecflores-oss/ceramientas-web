@@ -6,10 +6,29 @@ const pasoActivo = (p: Paso): boolean =>
 // Misma tolerancia que toleranciaTemp del firmware
 const TOLERANCIA_TEMP = 2
 
+// Regla de salto del firmware (calcularPasoParaTemperatura): arrancando en caliente, las etapas
+// iniciales ya cumplidas no se ejecutan. Devuelve el índice en `pasos` de la primera que sí; si
+// todas están cumplidas, el de la última activa. La usan la curva teórica y el informe.
+export function primerPasoPendiente(pasos: Paso[], tempInicio: number): number {
+  let ultimoActivo = 0
+  for (let i = 0; i < pasos.length; i++) {
+    const p = pasos[i]
+    if (!pasoActivo(p)) continue
+    ultimoActivo = i
+    const cumplido = p.temperatura > 0 && (p.velocidad >= 0
+      ? tempInicio >= p.temperatura - TOLERANCIA_TEMP
+      : tempInicio <= p.temperatura + TOLERANCIA_TEMP)
+    if (!cumplido) return i
+  }
+  return ultimoActivo
+}
+
 export function calcularCurvaTeorica(
   pasos: Paso[],
   tempInicio: number,
-  timestampInicio: number
+  timestampInicio: number,
+  // false cuando quien llama ya eligió desde qué paso dibujar (informe con ventana a mitad de programa)
+  saltearCumplidas = true
 ): PuntoCurva[] {
   const puntos: PuntoCurva[] = []
   let t = timestampInicio
@@ -17,16 +36,10 @@ export function calcularCurvaTeorica(
 
   puntos.push({ t, temp: tempActual })
 
-  // Arranque en caliente: el firmware saltea las etapas iniciales ya cumplidas
-  // (calcularPasoParaTemperatura). Se corta en la primera que no se saltea.
-  const activos = pasos.filter(pasoActivo)
-  const primerPendiente = activos.findIndex(p => !(p.temperatura > 0 && (p.velocidad >= 0
-    ? tempInicio >= p.temperatura - TOLERANCIA_TEMP
-    : tempInicio <= p.temperatura + TOLERANCIA_TEMP)))
-  // Todas cumplidas: queda solo la última
-  const pendientes = primerPendiente === -1 ? activos.slice(-1) : activos.slice(primerPendiente)
+  const desde = saltearCumplidas ? primerPasoPendiente(pasos, tempInicio) : 0
 
-  for (const paso of pendientes) {
+  for (const paso of pasos.slice(desde)) {
+    if (!pasoActivo(paso)) continue
     const velPorMin = Math.abs(paso.velocidad) / 10
     const delta = paso.temperatura - tempActual
 

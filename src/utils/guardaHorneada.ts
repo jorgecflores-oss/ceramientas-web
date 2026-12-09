@@ -11,6 +11,7 @@ export const MSG_HORNEADA_EN_CURSO = 'Hay una horneada en curso. No se pueden gu
 interface EstadoVivo {
   hornoId: string
   estado: string
+  programadoInicio?: number
   at: number
 }
 
@@ -21,33 +22,57 @@ export function useGuardaHorneada(hornoId: string | undefined) {
   const [vivo, setVivo] = useState<EstadoVivo | null>(null)
   const vivoRef = useRef<EstadoVivo | null>(null)
   const estadoStore = useHornoStore(s => hornoId ? s.estados[hornoId]?.estado : undefined)
+  const programadoStore = useHornoStore(s => hornoId ? s.estados[hornoId]?.programadoInicio : undefined)
 
   useEffect(() => {
     if (!hornoId) return
     return suscribirEstado(hornoId, data => {
-      const nuevo = { hornoId, estado: data.estado, at: Date.now() }
+      const nuevo = { hornoId, estado: data.estado, programadoInicio: data.programadoInicio, at: Date.now() }
       vivoRef.current = nuevo
       setVivo(nuevo)
     })
   }, [hornoId])
 
-  const enCurso = esProgramaActivo(vivo && vivo.hornoId === hornoId ? vivo.estado : estadoStore)
+  const actual = vivo && vivo.hornoId === hornoId ? vivo : null
+  const enCurso = esProgramaActivo(actual ? actual.estado : estadoStore)
+  const programadoInicio = (actual ? actual.programadoInicio : programadoStore) ?? 0
+
+  // Lectura al momento del click (no la del último render). Lo escuchado en esta pestaña manda
+  // sobre el store; sin ningún mensaje todavía, vale lo que dejó HornoPage.
+  function leer() {
+    const st = useHornoStore.getState()
+    const guardado = hornoId ? st.estados[hornoId] : undefined
+    const v = vivoRef.current && vivoRef.current.hornoId === hornoId ? vivoRef.current : null
+    return {
+      estado: v ? v.estado : guardado?.estado,
+      programadoInicio: (v ? v.programadoInicio : guardado?.programadoInicio) ?? 0,
+      conexion: v
+        ? calcularEstadoConexion('mqtt', v.at)
+        : calcularEstadoConexion(
+            hornoId ? st.ultimoVia[hornoId] ?? null : null,
+            hornoId ? st.ultimoRespuestaAt[hornoId] ?? 0 : 0,
+          ),
+    }
+  }
+
+  // Tras agendar desde esta pestaña: reflejarlo sin esperar el próximo mensaje del equipo
+  function anotarProgramado(inicioEpochSeg: number) {
+    if (!vivoRef.current || vivoRef.current.hornoId !== hornoId) return
+    vivoRef.current = { ...vivoRef.current, programadoInicio: inicioEpochSeg }
+    setVivo(vivoRef.current)
+  }
 
   // Se llama justo antes de escribir en el equipo. false = no enviar nada.
   // Con LED Offline no se sabe qué está haciendo el horno: se pregunta con el texto recibido.
-  function puedeEscribir(preguntaOffline: string): boolean {
+  function puedeEscribir(preguntaOffline: string, msgEnCurso = MSG_HORNEADA_EN_CURSO): boolean {
     if (!hornoId) return false
-    const st = useHornoStore.getState()
-    const v = vivoRef.current?.hornoId === hornoId ? vivoRef.current : null
-    if (esProgramaActivo(v ? v.estado : st.estados[hornoId]?.estado)) {
-      alert(MSG_HORNEADA_EN_CURSO)
+    const { estado, conexion } = leer()
+    if (esProgramaActivo(estado)) {
+      alert(msgEnCurso)
       return false
     }
-    const conexion = v
-      ? calcularEstadoConexion('mqtt', v.at)
-      : calcularEstadoConexion(st.ultimoVia[hornoId] ?? null, st.ultimoRespuestaAt[hornoId] ?? 0)
     return conexion !== 'offline' || confirm(preguntaOffline)
   }
 
-  return { enCurso, puedeEscribir }
+  return { enCurso, programadoInicio, leer, anotarProgramado, puedeEscribir }
 }

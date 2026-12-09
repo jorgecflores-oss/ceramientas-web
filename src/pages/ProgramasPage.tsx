@@ -4,7 +4,6 @@ import { SelectorHorno } from '../components/SelectorHorno'
 import { fetchProgramasOnce, postComando, postPrograma, deletePrograma, postProgramado, postHora } from '../services/hornoService'
 import { publicarComando } from '../services/mqttService'
 import { STORAGE_KEYS } from '../utils/constants'
-import { calcularEstadoConexion } from '../utils/conexion'
 import { esProgramaActivo, esProcesoActivo } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
 import { useGuardaHorneada, MSG_HORNEADA_EN_CURSO } from '../utils/guardaHorneada'
@@ -39,6 +38,10 @@ function normalizarSignosRampa(pasos: Paso[]): Paso[] {
 const formatVel = (v: number) => `${(v / 10).toFixed(1)}°C/min`
 
 const PREGUNTA_GUARDAR_OFFLINE = 'Sin respuesta reciente del horno. Si hay una horneada en curso, guardar puede cambiarle el programa a mitad de la cocción. ¿Guardar igual?'
+// Borrar no toca la RAM, pero borrar el programa en marcha impide reanudarlo tras un corte de luz
+const MSG_BORRAR_EN_CURSO = 'Hay una horneada en curso. No se pueden borrar programas ahora. Esperá a que termine.'
+const PREGUNTA_BORRAR_OFFLINE = 'Sin respuesta reciente del horno. Si hay una horneada en curso con este programa y se corta la luz, no se va a poder reanudar. ¿Borrar igual?'
+const MSG_PROGRAMAR_OCUPADO = 'El horno está en uso. Detené la horneada antes de programar.'
 
 // Traduce el error de postPrograma a un mensaje real para el usuario.
 // "nombre requerido" con nombre válido (1–19 chars) = firmware ≤ 3.6.0 con bug de extractStr en /req MQTT.
@@ -102,10 +105,10 @@ export function ProgramasPage() {
   const programas = useHornoStore(s => s.programas)
   const setProgramas = useHornoStore(s => s.setProgramas)
   const setEstado = useHornoStore(s => s.setEstado)
-  const { enCurso, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
+  // programadoInicio sale del hook: el del store queda congelado fuera de la pantalla Horno
+  const { enCurso, programadoInicio, leer, anotarProgramado, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
   // Inicio programado: el firmware sin soporte no manda pi/programadoInicio
   const soporteProgramado = useHornoStore(s => horno ? s.estados[horno.hornoId]?.programadoInicio !== undefined : false)
-  const programadoInicio = useHornoStore(s => horno ? s.estados[horno.hornoId]?.programadoInicio ?? 0 : 0)
   const [cargando, setCargando] = useState(false)
   const [error, setError] = useState('')
   const [reintento, setReintento] = useState(0)
@@ -175,19 +178,17 @@ export function ProgramasPage() {
   async function ejecutar(idx: number) {
     if (!horno) return
     // Firmware 3.6.7+ IGNORA "ejecutar" con horneada de programa en marcha (directo==0; Conexión Directa no, por eso esProgramaActivo y no esProcesoActivo) (antes reiniciaba reloj y temp_inicio):
-    // hay que detener primero. Se lee el estado fresco del store (no el del render).
+    // hay que detener primero; firmware anterior no lo ignora. Se lee el estado vivo (useGuardaHorneada).
     // Con proceso activo no se publica nada ni se toca ULTIMO_PROG. Con LED Offline no se sabe
     // qué está haciendo el horno: se pregunta antes de enviar.
-    const st = useHornoStore.getState()
-    const hornoId = horno.hornoId
-    if (esProgramaActivo(st.estados[hornoId]?.estado ?? null)) {
+    const { estado, programadoInicio: agendado, conexion } = leer()
+    if (esProgramaActivo(estado)) {
       alert('Hay una horneada en curso. Para ejecutar otro programa, detené primero la horneada.')
       return
     }
-    if ((st.estados[hornoId]?.programadoInicio ?? 0) > 0) {
+    if (agendado > 0) {
       if (!confirm('Hay un inicio programado. Si ejecutás ahora, se cancela. ¿Seguir?')) return
     }
-    const conexion = calcularEstadoConexion(st.ultimoVia[hornoId] ?? null, st.ultimoRespuestaAt[hornoId] ?? 0)
     if (conexion === 'offline') {
       if (!confirm('Sin respuesta reciente del horno. Si hay una horneada en curso, el horno ignora el comando. ¿Enviar igual?')) return
     }
@@ -220,8 +221,8 @@ export function ProgramasPage() {
 
   function abrirProgramar(idx: number, nombre: string) {
     if (!horno) return
-    if (esProcesoActivo(useHornoStore.getState().estados[horno.hornoId]?.estado ?? null)) {
-      alert('El horno está en uso. Detené la horneada antes de programar.')
+    if (esProcesoActivo(leer().estado)) {
+      alert(MSG_PROGRAMAR_OCUPADO)
       return
     }
     setProgramar({ idx, nombre, hora: '', paso: 'hora', entiendo: false })
@@ -231,6 +232,11 @@ export function ProgramasPage() {
     if (!horno || !programar || !programar.hora) return
     const hornoId = horno.hornoId
     const { idx } = programar
+    // La horneada pudo arrancar desde el tablero con el modal abierto (el equipo cancelaría la agenda)
+    if (esProcesoActivo(leer().estado)) {
+      alert(MSG_PROGRAMAR_OCUPADO)
+      return
+    }
     // Se recalcula al confirmar: el modal pudo quedar abierto un rato
     const res = resolverInicio(programar.hora)
     if ('error' in res) { alert(mensajeErrorProgramado(res.error)); return }
@@ -256,6 +262,7 @@ export function ProgramasPage() {
       localStorage.setItem(STORAGE_KEYS.ULTIMO_PROG(hornoId), String(idx))
       const estadoActual = useHornoStore.getState().estados[hornoId]
       if (estadoActual) setEstado({ ...estadoActual, programadoInicio: epoch, programadoIdx: idx })
+      anotarProgramado(epoch)
       feedbackBoton()
       setProgramar(null)
       alert(`Programado: ${formatearDiaHora(ms)}. Lo ves y lo cancelás en la pantalla Horno.`)
@@ -274,6 +281,10 @@ export function ProgramasPage() {
 
   async function borrarPrograma(idx: number) {
     if (!horno?.hornoId) return
+    if (!puedeEscribir(PREGUNTA_BORRAR_OFFLINE, MSG_BORRAR_EN_CURSO)) {
+      setConfirmarBorrar(null)
+      return
+    }
     feedbackBoton()
     try {
       await deletePrograma(horno.hornoId, idx)
@@ -487,7 +498,7 @@ export function ProgramasPage() {
 
         {enCurso && (
           <p className="text-sm text-amber-400 bg-amber-500/10 border border-amber-500/40 rounded-lg px-3 py-2 mb-3">
-            Horneada en curso: podés ver los programas, pero no guardarlos.
+            Horneada en curso: podés ver los programas, pero no guardarlos ni borrarlos.
           </p>
         )}
 
@@ -716,6 +727,7 @@ export function ProgramasPage() {
             <p className="text-sm text-neutral-400 mb-6">
               {programas[confirmarBorrar]?.nombre ?? `Programa ${confirmarBorrar}`} — esta acción no se puede deshacer.
             </p>
+            {enCurso && <p className="text-sm text-amber-400 mb-3">{MSG_BORRAR_EN_CURSO}</p>}
             <div className="flex gap-2">
               <button
                 onClick={() => setConfirmarBorrar(null)}
@@ -725,7 +737,8 @@ export function ProgramasPage() {
               </button>
               <button
                 onClick={() => borrarPrograma(confirmarBorrar)}
-                className="flex-1 py-2 bg-red-600 hover:bg-red-700 rounded-lg font-semibold transition active:scale-95 duration-75"
+                disabled={enCurso}
+                className="flex-1 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg font-semibold transition active:scale-95 duration-75"
               >
                 Borrar
               </button>
