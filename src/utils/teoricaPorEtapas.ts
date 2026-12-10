@@ -21,9 +21,11 @@ export function ajustarTeoricaPorEtapas(
     let t = arranque.t
     let temp = arranque.temp
     const salida: PuntoCurva[] = [{ ...arranque }]
-    const agregar = (tp: number, tempP: number) => {
+    const agregar = (tp: number, tempP: number, marcas: Pick<PuntoCurva, 'intermedio' | 'objetivo'> = {}) => {
       const ultimo = salida[salida.length - 1]
-      if (ultimo.t !== tp || ultimo.temp !== tempP) salida.push({ t: tp, temp: tempP })
+      if (ultimo.t !== tp || ultimo.temp !== tempP) salida.push({ t: tp, temp: tempP, ...marcas })
+      // Ya estaba el punto: si ahora es el nodo del programa, deja de ser auxiliar
+      else if (marcas.objetivo !== undefined) salida[salida.length - 1] = { t: tp, temp: tempP, ...marcas }
     }
 
     for (const paso of pasos.slice(primerPasoPendiente(pasos, temp))) {
@@ -39,7 +41,7 @@ export function ajustarTeoricaPorEtapas(
 
       if (tFin < tProg) {
         // Llegó antes de lo programado: la rampa se corta ahí
-        salida.push({ t: tFin, temp: temp + Math.sign(delta) * velAbs * (tFin - t) / 60000 })
+        salida.push({ t: tFin, temp: temp + Math.sign(delta) * velAbs * (tFin - t) / 60000, intermedio: true })
       } else {
         salida.push({ t: tProg, temp: objetivo })
         // Llegó tarde: tramo plano en el objetivo hasta el cruce
@@ -55,7 +57,8 @@ export function ajustarTeoricaPorEtapas(
         t = tFin
         temp = cruce ? cruce.temp : objetivo
         // La rampa siguiente se dibuja desde la temperatura real del cambio de etapa
-        if (cruce) agregar(t, temp)
+        // Llegando antes, este punto hace de nodo de la etapa; llegando tarde el nodo ya está dibujado
+        if (cruce) agregar(t, temp, tFin < tProg ? { objetivo } : { intermedio: true })
       }
     }
 

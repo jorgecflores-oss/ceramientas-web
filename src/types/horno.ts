@@ -72,6 +72,10 @@ export interface PuntoCurva {
   temp: number
   // Solo en la teórica de un arranque en caliente: marca el arranque real; lo anterior es reconstrucción
   ancla?: boolean
+  // Punto auxiliar de la teórica ajustada: forma la línea, sin círculo ni tick
+  intermedio?: boolean
+  // Nodo del programa dibujado en otra temperatura (llegada anticipada): el tick usa este valor
+  objetivo?: number
 }
 
 export interface Programa {
