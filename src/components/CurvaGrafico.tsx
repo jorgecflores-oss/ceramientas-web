@@ -10,7 +10,8 @@ const PAD_BOTTOM  = 22
 const PAD_RIGHT   = 8
 const SVG_H       = 260
 const PLOT_H      = SVG_H - PAD_TOP - PAD_BOTTOM
-const MIN_WIN_MS  = 10 * 60 * 1000
+const MIN_WIN_MS  = 10 * 60 * 1000  // ancho mínimo del eje X cuando no hay curva teórica
+const MARGEN_FIN  = 0.03            // aire a la derecha con teórica, como fracción del ancho total
 const MIN_ZOOM_MS = 2 * 60 * 1000
 const MIN_ZOOM_DEG = 20
 const UMBRAL_PAN_PX = 6
@@ -135,7 +136,11 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
   const { tMin: tMinDatos, tMax: tMaxDatos } = useMemo(() => {
     const teoEnd = hayTeoricoEf ? teoricoEf![teoricoEf!.length - 1].t : 0
     const realEnd = puntosEfFilt.length > 0 ? puntosEfFilt[puntosEfFilt.length - 1].t : t0
-    return { tMin: t0, tMax: Math.max(teoEnd, realEnd, t0 + MIN_WIN_MS) }
+    // Con teórica se conoce la duración: el eje termina en el último dato más un margen, así un
+    // programa corto ocupa todo el ancho. Sin teórica, piso de MIN_WIN_MS.
+    const fin = Math.max(teoEnd, realEnd)
+    if (hayTeoricoEf && fin > t0) return { tMin: t0, tMax: fin + (fin - t0) * MARGEN_FIN }
+    return { tMin: t0, tMax: Math.max(realEnd, t0 + MIN_WIN_MS) }
   }, [t0, hayTeoricoEf, teoricoEf, puntosEfFilt])
 
   const { yMin: yMinDatos, yMax: yMaxDatos } = useMemo(() => {
