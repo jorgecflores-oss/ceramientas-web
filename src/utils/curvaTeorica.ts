@@ -4,7 +4,7 @@ const pasoActivo = (p: Paso): boolean =>
   p.velocidad !== 0 || p.temperatura !== 0 || p.tiempo !== 0
 
 // Misma tolerancia que toleranciaTemp del firmware
-const TOLERANCIA_TEMP = 2
+export const TOLERANCIA_TEMP = 2
 // Temperatura de partida supuesta para dibujar el tramo previo a un arranque en caliente
 const TEMP_BASE = 20
 

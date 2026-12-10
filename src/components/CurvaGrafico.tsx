@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo, useId } from 'react'
 import type { PuntoCurva } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
+import { ajustarTeoricaPorEtapas } from '../utils/teoricaPorEtapas'
 
 const MAX_HUECO_REAL_MS = 10 * 60 * 1000  // hueco máximo entre puntos reales antes de cortar el trazo
 const PAD_LEFT    = 38
@@ -117,9 +118,16 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
     () => (snapshot ? espaciarMismoMinuto(snapshot.historialTemp) : null),
     [snapshot]
   )
+  // Sin programa en el snapshot la función devuelve la teórica guardada
+  const snapTeorica = useMemo(
+    () => (snapshot && snapPuntos
+      ? ajustarTeoricaPorEtapas(snapshot.programa?.pasos, snapshot.puntosTeoricos, snapPuntos)
+      : null),
+    [snapshot, snapPuntos]
+  )
   const puntosEf: PuntoCurva[] = modoSnapshot && snapPuntos ? snapPuntos : puntos
   const teoricoEf: PuntoCurva[] | undefined = modoSnapshot
-    ? (snapshot!.puntosTeoricos.length > 1 ? snapshot!.puntosTeoricos : undefined)
+    ? (snapTeorica && snapTeorica.length > 1 ? snapTeorica : undefined)
     : (hayTeorica ? puntosTeoricos! : undefined)
   const xAhoraEf: number | undefined = modoSnapshot ? snapshot!.xAhoraFinal : xAhora
   const hayTeoricoEf = teoricoEf && teoricoEf.length > 1
