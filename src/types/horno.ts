@@ -108,6 +108,7 @@ export interface ConfigHorno {
   consumo?: number
   versionFirmware?: string
   limites?: LimitesConfig  // v3.6.0+ — ausente en firmware viejo
+  sonidoAvisos?: boolean   // ausente = firmware sin soporte para silenciar avisos
 }
 
 export interface Horneada {

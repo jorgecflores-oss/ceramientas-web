@@ -139,6 +139,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   const [potencia, setPotencia] = useState('')
   const [factura, setFactura] = useState('')
   const [consumo, setConsumo] = useState('')
+  const [sonidoAvisos, setSonidoAvisos] = useState<boolean | null>(null)  // null = sin soporte o todavía sin leer
   const [limites, setLimites] = useState<LimitesConfig>(LIMITES_LEGACY)
   const [versionFw, setVersionFw] = useState<string | null>(null)
   const [resetsFw, setResetsFw] = useState<{ ultimo?: string; historial?: string[]; aviso?: string; rec?: string[] } | null>(null)
@@ -165,9 +166,12 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   const [reiniciando, setReiniciando] = useState(false)
 
   useEffect(() => {
+    setSonidoAvisos(null)
     if (!horno?.hornoId) return
+    let vigente = true  // una respuesta tardía del horno anterior no debe mostrar el interruptor
     getConfig(horno.hornoId)
       .then(cfg => {
+        if (vigente) setSonidoAvisos(cfg.sonidoAvisos ?? null)
         setPotencia(String(cfg.potencia ?? 6000))
         setFactura(String(cfg.factura ?? 71000))
         setConsumo(String(cfg.consumo ?? 520))
@@ -175,6 +179,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
         setVersionFw(cfg.versionFirmware ?? null)
       })
       .catch(e => console.error('[getConfig]', e))
+    return () => { vigente = false }
   }, [horno?.hornoId])
 
   useEffect(() => {
@@ -231,7 +236,9 @@ export function ConfigPage({ onAgregarHorno }: Props) {
     setGuardando(true)
     try {
       if (!horno) return
-      const cmd = `setconfig:potencia=${potR},factura=${facR},consumo=${conR}`
+      const son = sonidoAvisos
+      const cmdSonido = son === null ? '' : `,sonido=${son ? 1 : 0}`
+      const cmd = `setconfig:potencia=${potR},factura=${facR},consumo=${conR}${cmdSonido}`
       const ok = publicarComando(horno.hornoId, cmd)
       if (!ok) {
         await postComando(horno.hornoId, cmd)
@@ -251,6 +258,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
         aplicado = (cfg.potencia === undefined || cfg.potencia === potR)
           && (cfg.factura === undefined || cfg.factura === facR)
           && (cfg.consumo === undefined || cfg.consumo === conR)
+          && (son === null || cfg.sonidoAvisos === undefined || cfg.sonidoAvisos === son)
       }
       if (!cfg) {
         alert('Comando enviado, pero no se pudo verificar con el horno.')
@@ -261,6 +269,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
         setPotencia(String(cfg.potencia ?? potR))
         setFactura(String(cfg.factura ?? facR))
         setConsumo(String(cfg.consumo ?? conR))
+        if (son !== null) setSonidoAvisos(cfg.sonidoAvisos ?? son)
         throw new Error('El horno no aplicó el cambio')
       }
       alert('Guardado')
@@ -608,7 +617,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between pb-2">
+              <div className={`flex items-center justify-between ${sonidoAvisos === null ? 'pb-2' : 'border-b border-neutral-800 pb-4'}`}>
                 <label className="text-xs text-neutral-400 uppercase tracking-wider">Consumo</label>
                 <div className="flex items-center gap-2">
                   <input
@@ -623,6 +632,26 @@ export function ConfigPage({ onAgregarHorno }: Props) {
                   <span className="text-neutral-500 text-sm w-16">kWh/mes</span>
                 </div>
               </div>
+
+              {sonidoAvisos !== null && (
+                <div className="flex items-center justify-between gap-4 pb-2">
+                  <div>
+                    <p className="text-xs text-neutral-400 uppercase tracking-wider">Avisos sonoros</p>
+                    <p className="text-xs text-neutral-500 mt-1">Inicio, etapas y fin. Las alarmas suenan siempre.</p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={sonidoAvisos}
+                    aria-label="Avisos sonoros"
+                    onClick={() => { feedbackBoton(); setSonidoAvisos(!sonidoAvisos) }}
+                    disabled={guardando}
+                    className={`relative shrink-0 w-12 h-7 rounded-full transition disabled:opacity-50 ${sonidoAvisos ? 'bg-orange-500' : 'bg-neutral-700'}`}
+                  >
+                    <span className={`absolute top-1 left-1 w-5 h-5 rounded-full bg-white transition-transform ${sonidoAvisos ? 'translate-x-5' : ''}`} />
+                  </button>
+                </div>
+              )}
             </div>
 
             <button
