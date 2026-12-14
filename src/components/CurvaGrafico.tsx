@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo, useId } from 'react'
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import type { PuntoCurva } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
@@ -31,6 +32,15 @@ function interpolarTemp(puntos: PuntoCurva[], t: number): number {
     }
   }
   return puntos[puntos.length - 1].temp
+}
+
+// Para el cursor: h:mm:ss (piso de segundos)
+function formatHoraRelSeg(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
 function formatHoraRel(ms: number): string {
@@ -92,8 +102,10 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
   const uid = rawId.replace(/:/g, '')
   const containerRef = useRef<HTMLDivElement>(null)
   const [svgW, setSvgW] = useState(300)
-  const [tooltipVisible, setTooltipVisible] = useState(false)
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Cursor táctil: instante (ms absolutos) elegido tocando el gráfico; no se oculta solo
+  const [cursorT, setCursorT] = useState<number | null>(null)
+  // Fin del último pan/pinch: el clic que el navegador dispara después de un gesto no mueve el cursor
+  const gestoRecienteRef = useRef(0)
 
   useEffect(() => {
     const el = containerRef.current
@@ -106,8 +118,6 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
     ro.observe(el)
     return () => ro.disconnect()
   }, [])
-
-  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current) }, [])
 
   const hayTeorica = puntosTeoricos && puntosTeoricos.length > 1
   const modoSnapshot = !hayTeorica && !!snapshot && (snapshot.historialTemp.length > 0 || snapshot.puntosTeoricos.length > 1)
@@ -274,9 +284,11 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
 
     const onTouchEnd = (e: TouchEvent) => {
       if (e.touches.length === 0) {
+        if (modo === 'pan' || modo === 'pinch') gestoRecienteRef.current = Date.now()
         modo = null
         touchPinchActivo = false
       } else if (e.touches.length === 1) {
+        if (modo === 'pan' || modo === 'pinch') gestoRecienteRef.current = Date.now()
         modo = 'pan-pendiente'
         xPanInicial = e.touches[0].clientX
         yPanInicial = e.touches[0].clientY
@@ -432,23 +444,29 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
     ? (() => { const x = xp(tAhora); return x >= PAD_LEFT && x <= PAD_LEFT + plotW ? x : null })()
     : null
 
+  // Cartel del cursor: real y teórica interpoladas en el instante tocado; fuera del rango de cada curva, null
   const tooltip = useMemo(() => {
-    if (!tooltipVisible || puntosEfFilt.length < 1) return null
-    const lastPt = puntosEfFilt[puntosEfFilt.length - 1]
-    const real = Math.round(lastPt.temp)
-    const teo = hayTeoricoEf ? Math.round(interpolarTemp(teoricoEf!, lastPt.t)) : null
-    const relMs = (tAhora ?? lastPt.t) - t0
-    return { relMs, real, teo }
-  }, [tooltipVisible, puntosEfFilt, hayTeoricoEf, teoricoEf, tAhora, t0])
+    if (cursorT === null || puntosEfFilt.length < 1) return null
+    const realOk = cursorT >= puntosEfFilt[0].t && cursorT <= puntosEfFilt[puntosEfFilt.length - 1].t
+    const real = realOk ? interpolarTemp(puntosEfFilt, cursorT) : null
+    const teoOk = hayTeoricoEf && cursorT >= teoricoEf![0].t && cursorT <= teoricoEf![teoricoEf!.length - 1].t
+    const teo = teoOk ? interpolarTemp(teoricoEf!, cursorT) : null
+    return { t: cursorT, relMs: cursorT - t0, real, teo }
+  }, [cursorT, puntosEfFilt, hayTeoricoEf, teoricoEf, t0])
 
-  const handleClick = () => {
-    if (timerRef.current) clearTimeout(timerRef.current)
-    setTooltipVisible(v => {
-      if (v) return false
-      timerRef.current = setTimeout(() => setTooltipVisible(false), 6000)
-      return true
-    })
+  // Toque: pone el cursor en ese instante (inversa de xp con la vista actual)
+  const handleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (Date.now() - gestoRecienteRef.current < 400) return
+    const el = containerRef.current
+    if (!el) return
+    const x = e.clientX - el.getBoundingClientRect().left
+    if (x < PAD_LEFT || x > PAD_LEFT + plotW) return
+    setCursorT(tMin + ((x - PAD_LEFT) / plotW) * (tMax - tMin))
   }
+
+  // x del cursor; fuera de la vista (por pan/zoom) no se dibuja línea ni cartel, pero el estado se conserva
+  const xCursor = tooltip ? xp(tooltip.t) : null
+  const cursorVisible = xCursor !== null && xCursor >= PAD_LEFT && xCursor <= PAD_LEFT + plotW
 
   const sinDatos = puntosEfFilt.length === 0 && !hayTeoricoEf
   // El arranque en caliente no es un nodo del programa: sin círculo ni etiqueta
@@ -595,22 +613,44 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
                 <line x1={xNow} y1={PAD_TOP} x2={xNow} y2={PAD_TOP + plotH}
                   stroke="#4CAF50" strokeWidth={1.5} opacity={0.65} />
               )}
+
+              {tooltip && cursorVisible && xCursor !== null && (
+                <>
+                  <line x1={xCursor} y1={PAD_TOP} x2={xCursor} y2={PAD_TOP + plotH}
+                    stroke="#e5e5e5" strokeWidth={1} opacity={0.7} strokeDasharray="3,3" />
+                  {tooltip.real !== null && yp(tooltip.real) >= PAD_TOP && yp(tooltip.real) <= PAD_TOP + plotH && (
+                    <circle cx={xCursor} cy={yp(tooltip.real)} r={3} fill="#FF6B35" />
+                  )}
+                  {tooltip.teo !== null && yp(tooltip.teo) >= PAD_TOP && yp(tooltip.teo) <= PAD_TOP + plotH && (
+                    <circle cx={xCursor} cy={yp(tooltip.teo)} r={3} fill="#64B5F6" />
+                  )}
+                </>
+              )}
             </svg>
 
-            {tooltip && (
+            {tooltip && cursorVisible && xCursor !== null && (
               <div
                 className="absolute top-8 bg-neutral-800/95 border border-neutral-700 rounded-lg px-3 py-2 text-xs pointer-events-none"
-                style={{ left: xNow !== null ? Math.max(PAD_LEFT, Math.min(svgW - 130, xNow - 55)) : PAD_LEFT + 10 }}
+                style={{ left: Math.max(PAD_LEFT, Math.min(svgW - 130, xCursor - 55)) }}
               >
-                <div className="text-neutral-500 mb-1 font-bold tracking-wider">{formatHoraRel(tooltip.relMs)}</div>
-                <div className="text-orange-400">Real: {tooltip.real}°C</div>
+                <div className="flex items-center justify-between gap-3 mb-1">
+                  <span className="text-neutral-500 font-bold tracking-wider">{formatHoraRelSeg(tooltip.relMs)}</span>
+                  <button
+                    onClick={(e) => { e.stopPropagation(); setCursorT(null) }}
+                    className="pointer-events-auto text-neutral-400 px-1 leading-none"
+                    aria-label="Cerrar cursor"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="text-orange-400">Real: {tooltip.real !== null ? `${Math.round(tooltip.real)}°C` : '—'}</div>
                 {tooltip.teo !== null && (
-                  <>
-                    <div className="text-blue-300">Teórica: {tooltip.teo}°C</div>
-                    <div className={`font-semibold ${tooltip.real - tooltip.teo >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                      Δ {tooltip.real - tooltip.teo >= 0 ? '+' : ''}{tooltip.real - tooltip.teo}°C
-                    </div>
-                  </>
+                  <div className="text-blue-300">Teórica: {tooltip.teo.toFixed(1)}°C</div>
+                )}
+                {tooltip.real !== null && tooltip.teo !== null && (
+                  <div className={`font-semibold ${tooltip.real - tooltip.teo >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                    Δ {tooltip.real - tooltip.teo >= 0 ? '+' : ''}{(tooltip.real - tooltip.teo).toFixed(1)}°C
+                  </div>
                 )}
               </div>
             )}

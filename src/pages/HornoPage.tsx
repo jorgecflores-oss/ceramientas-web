@@ -717,6 +717,17 @@ export function HornoPage() {
           tempAncla = primerTempReal
           const anclaCorregida = useHornoStore.getState().tIniciosMap[hornoId]
           if (anclaCorregida != null) tAncla = anclaCorregida
+        } else {
+          // Sin puntos reales todavía: tempCapture es la temperatura mostrada al detectar el arranque y puede
+          // diferir de la temperatura real de inicio del equipo (la teórica salía ~2 min tarde por arrancar
+          // en ~27 °C en vez de ~30 °C). Con curvaMeta (retained, puede llegar después) se usa la del equipo.
+          for (let i = 0; i < 4 && curvaMetaRef.current === null; i++) {
+            await new Promise(resolve => setTimeout(resolve, 250))
+          }
+          const tempMeta = curvaMetaRef.current?.tempInicio
+          if (typeof tempMeta === 'number' && Number.isFinite(tempMeta) && tempMeta >= 0 && tempMeta <= 1400) {
+            tempAncla = tempMeta
+          }
         }
       }
     }
