@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
-import { anclarTeoricaEnPrimerPunto } from '../utils/anclaTeorica'
 import { useHornoStore, anclaCurva, UMBRAL_REBASE_MS, UNIX_MINIMO } from '../store/hornoStore'
 import { suscribirEstado, suscribirNotif, suscribirCurvaMeta, suscribirOnline, publicarComando, estaConectado, detenerMQTT, iniciarMQTT } from '../services/mqttService'
 import { postComando, getProgramas, getConfig, getEstado, getCurva, refreshIPCache, paginarCurvaCompleta, getEventos, postHora, deleteProgramado } from '../services/hornoService'
@@ -70,11 +69,6 @@ export function HornoPage() {
   const programas = useHornoStore((s) => s.programas)
   // Solo para dibujar: el firmware sella los puntos en minutos enteros
   const puntosGrafico = useMemo(() => espaciarMismoMinuto(historialTemp), [historialTemp])
-  // Solo para dibujar: la teórica arranca en el primer punto real del equipo (un único corrimiento de origen)
-  const puntosTeoricosGrafico = useMemo(
-    () => anclarTeoricaEnPrimerPunto(programaActivo?.pasos, puntosTeoricos, puntosGrafico),
-    [programaActivo, puntosTeoricos, puntosGrafico]
-  )
 
   const estadoPrevioRef      = useRef<string | null>(null)
   const corteLuzCooldownRef  = useRef(0)
@@ -1073,8 +1067,7 @@ export function HornoPage() {
       <div className="bg-neutral-900 rounded-2xl p-4 border border-neutral-800 mb-6">
         <CurvaGrafico
           puntos={puntosGrafico}
-          puntosTeoricos={puntosTeoricosGrafico}
-          tCero={puntosTeoricos[0]?.t}
+          puntosTeoricos={puntosTeoricos}
           xAhora={xAhora}
           ultimoYMax={ultimoYMax}
           snapshot={snapshot}

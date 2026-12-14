@@ -3,7 +3,6 @@ import type { MouseEvent as ReactMouseEvent } from 'react'
 import type { PuntoCurva } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
-import { anclarTeoricaEnPrimerPunto } from '../utils/anclaTeorica'
 
 const MAX_HUECO_REAL_MS = 10 * 60 * 1000  // hueco máximo entre puntos reales antes de cortar el trazo
 const PAD_LEFT    = 38
@@ -103,13 +102,11 @@ interface Props {
   xAhora?: number
   ultimoYMax?: number | null
   snapshot?: Snapshot | null
-  // Instante (ms) del arranque del proceso: el cero del eje de tiempo, aunque la teórica dibujada empiece después
-  tCero?: number
 }
 
 interface Vista { tIni: number; tFin: number; yIni: number; yFin: number }
 
-export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snapshot, tCero }: Props) {
+export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snapshot }: Props) {
   const rawId = useId()
   const uid = rawId.replace(/:/g, '')
   const containerRef = useRef<HTMLDivElement>(null)
@@ -139,26 +136,17 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
     () => (snapshot ? espaciarMismoMinuto(snapshot.historialTemp) : null),
     [snapshot]
   )
-  // Solo para dibujar: la teórica del snapshot arranca en el primer punto real (sin programa queda la guardada)
-  const snapTeorica = useMemo(
-    () => (snapshot && snapPuntos
-      ? anclarTeoricaEnPrimerPunto(snapshot.programa?.pasos, snapshot.puntosTeoricos, snapPuntos)
-      : null),
-    [snapshot, snapPuntos]
-  )
   const puntosEf: PuntoCurva[] = modoSnapshot && snapPuntos ? snapPuntos : puntos
   const teoricoEf: PuntoCurva[] | undefined = modoSnapshot
-    ? (snapTeorica && snapTeorica.length > 1 ? snapTeorica : undefined)
+    ? (snapshot!.puntosTeoricos.length > 1 ? snapshot!.puntosTeoricos : undefined)
     : (hayTeorica ? puntosTeoricos! : undefined)
   const xAhoraEf: number | undefined = modoSnapshot ? snapshot!.xAhoraFinal : xAhora
   const hayTeoricoEf = teoricoEf && teoricoEf.length > 1
 
-  // Cero del eje: el arranque del proceso (origen crudo del equipo), no el origen de la teórica re-anclada
-  const tCeroEf = modoSnapshot ? snapshot?.puntosTeoricos[0]?.t : tCero
   const t0 = useMemo(() => {
-    if (hayTeoricoEf) return tCeroEf ?? teoricoEf![0].t
+    if (hayTeoricoEf) return teoricoEf![0].t
     return puntosEf.length > 0 ? puntosEf[0].t : Date.now()
-  }, [hayTeoricoEf, tCeroEf, teoricoEf, puntosEf])
+  }, [hayTeoricoEf, teoricoEf, puntosEf])
 
   const puntosEfFilt = useMemo(() => {
     return hayTeoricoEf ? puntosEf.filter(p => p.t >= t0) : puntosEf

@@ -49,7 +49,6 @@ src/
     programado.ts      ← inicio programado: proximaOcurrencia, inicioValido, formatearDiaHora, mensajeErrorProgramado; pasosEfectivos/duracionMinutos/duracionTotal
     preparaExport.ts   ← prepararExportacion: completa curva desde el equipo, eventos, AVISOs (previo al export)
     completarCurva.ts  ← completarCurvaEquipo / completarCurvaAlAbrir / bajarCurvaHastaTotal: completa la curva guardada desde la RAM del equipo (verifica misma horneada, fusiona páginas parciales)
-    anclaTeorica.ts    ← anclarTeoricaEnPrimerPunto: solo dibujo, ancla la teórica en el primer punto real
     entradaSinFecha.ts ← validaciones compartidas de entradas de historial "Sin fecha" (resolverProgramaDesdeHistorial y fecha estimada de HistorialPage)
     fechasHistorial.ts ← firmaEntrada / leerFechasGuardadas / guardarFechaEntrada: fechas estimadas del Historial guardadas en el dispositivo (STORAGE_KEYS.HISTORIAL_FECHAS)
   App.tsx             ← router login/horno
@@ -286,6 +285,7 @@ No hay detección por AP: iOS/WebKit bloquea pedidos a `http://192.168.4.1` desd
 - Fix (2026-12-14): la teórica del gráfico arranca en el primer punto real del equipo (un solo ancla de origen, solo dibujo). Motivo: con el cursor se vio que en una reconexión a mitad de horneada la teórica arrancaba en tempInicio (25,7 °C) y el primer punto real, 1:08 después, ya estaba en 30 °C: la real salía ~1,5 min adelantada en cada nodo (en Chrome, con la teórica arrancando en el primer punto real, coincidía dentro de ±0,3 min). `anclarTeoricaEnPrimerPunto` (`utils/anclaTeorica.ts`, pura) recalcula `calcularCurvaPrograma(pasos, primer.temp, primer.t)`; condiciones: sin `ancla` en la teórica, primer punto real a 0–2 min del origen, diferencia de temperatura ≤ 15 °C y no ya anclada (≤ 1 s y < 0,5 °C); si no, teórica cruda. HornoPage (`puntosTeoricosGrafico`) y CurvaGrafico en modo snapshot. Store, snapshot guardado, localStorage e informes siguen con la teórica cruda. `tCero` (HornoPage: `puntosTeoricos[0]?.t`; snapshot: `puntosTeoricos[0]?.t`) mantiene el cero del eje, el cursor y `xAhora` en el arranque del proceso. Sin compilar.
 - Fix (2026-12-14): marcas del eje de tiempo alineadas al arranque (`ticksTiempo(..., baseMs = t0)`: antes caían en minutos del reloj y el texto se redondeaba hacia abajo, la marca "0:02" estaba en 2:36); etiquetas de nodos de la teórica redondeadas al minuto más cercano (`formatHoraRelRedondeado`). Sin compilar.
 - Aclaración (2026-12-14) sobre el cambio de ancla de horneada nueva (`f0ad90a`): solo cubre el arranque con la app abierta y sin puntos reales todavía; la hipótesis original (temperatura de arranque mal tomada) no explicaba el caso de reconexión, que se resuelve con el re-anclaje de dibujo de arriba.
+- Fix (2026-12-14): se revierte el anclaje de la teórica en el primer punto real (574511b). El horno corta a consigna +2 °C y reconecta a −2 °C: en la meseta de 400 °C de Mixta la real va de 398 a 402 (media 400,5), y en las rampas queda centrada en −2,5 °C respecto de la teórica anclada. La línea que sigue el horno arranca en curvaMeta.tempInicio en el arranque real (25,7 °C → 27,4 °C al minuto 1:08, contra 30 °C del primer punto real: 2,6 °C de diferencia). El sobrepaso inicial y el adelanto de ~1 min en los nodos son histéresis y corte de etapa 2 °C antes; no se acumulan. Se mantienen del commit: marcas del eje alineadas al arranque y nodos redondeados. Sin compilar.
 
 ## Notas arquitectura relevantes
 
@@ -400,7 +400,6 @@ El browser no puede recibir UDP (puerto 5005 que usa el Android). Solución en d
 - **Teórica al reabrir — `mismaHorneada` inalcanzable** — por el `clearCurvaTeorica()` previo, esa rama y `huboRebase` nunca se cumplen. Código muerto en la práctica; decidir si se elimina o si se captura también `tIniciosMap` antes del clear.
 - **Horneada nueva (`esNuevo && !keepHistorial`)** — con punto real de `resincronizarCurvaReal`, `tempAncla` es el primer punto; sin punto real ya usa `curvaMeta.tempInicio` (espera hasta 1 s) y solo cae a `tempCapture` si no llega.
 - **Verificación pendiente** — los commits `bad6f4c` y `f3d53a2` se hicieron sin `npm run build` (prompts NO COMPILAR). Falta build y prueba en horno real.
-- **Origen de la teórica gráfico vs informe** — el gráfico y el informe pueden diferir ~1 min en el origen de la teórica (el gráfico la ancla en el primer punto real, el informe usa la cruda).
 - **Bundle size** — Recharts + MQTT.js son las causas principales. Solución: dynamic import de Recharts (`React.lazy`) para code-split. No es bloqueante pero afecta TTI en conexiones lentas.
 - **Deploy** — actualmente manual (`git push` → GitHub Actions). El workflow ya está en `.github/workflows/deploy.yml`. URL: `https://jorgecflores-oss.github.io/ceramientas-web/`.
 
