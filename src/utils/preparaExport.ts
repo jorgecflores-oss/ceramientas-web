@@ -88,7 +88,7 @@ export async function prepararExportacion(hornoId: string, snapOriginal: Snapsho
   try {
     comp = await completarCurvaEquipo(hornoId, snapOriginal, { cancelar: cancelarC })
   } catch {
-    comp = { estado: 'sin_respuesta', snap: snapOriginal, agregados: 0, parcial: false, ultimoMinuto: null, puntosBajados: 0, puntosEquipo: 0 }
+    comp = { estado: 'sin_respuesta', snap: snapOriginal, agregados: 0, parcial: false, ultimoMinuto: null, puntosBajados: 0, puntosEquipo: 0, fechaDesdeT0: false }
   }
   const completoOk = comp.estado === 'ok'
   // 'sin_novedad': lo guardado ya cubre todo lo que tiene el equipo, no es una falla

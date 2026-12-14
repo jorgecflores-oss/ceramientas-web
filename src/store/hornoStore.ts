@@ -60,6 +60,13 @@ export interface Snapshot {
   puntosEquipo?: number
   // true = el equipo no tenía hora al arrancar la horneada: la fecha de inicio salió de t0 (reloj del equipo)
   fechaDesdeT0?: boolean
+  // Programa y teórica reconstruidos por nombre desde /historial (no del arranque real); ver resolverProgramaDesdeHistorial.
+  // pasoInicial/anclaT/anclaTemp: la curva del equipo arranca a mitad del programa.
+  programaDesdeHistorial?: boolean
+  programaOrigenSinFecha?: boolean
+  pasoInicial?: number
+  anclaT?: number
+  anclaTemp?: number
 }
 
 interface HornoState {

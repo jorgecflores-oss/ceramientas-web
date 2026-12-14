@@ -5,6 +5,7 @@ import { getHistorial, getHistorialCache, deleteHistorialItem, deleteHistorialAl
 import type { Horneada } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
 import { fechaHistorialValida, fechaEstimadaEntrada } from '../utils/entradaSinFecha'
+import { estimarFechaInicioDesdeEquipo } from '../utils/completarCurva'
 
 const MOTIVO_INFO: Record<string, { texto: string; color: string }> = {
   normal:               { texto: '✓ Finalizado normalmente', color: 'text-green-500'  },
@@ -99,6 +100,31 @@ export function HistorialPage() {
     cargar()
   }, [cargar, horno?.hornoId])
 
+  // Fecha de la entrada 0 "Sin fecha" según el t0 del equipo: undefined = todavía no se sabe (se ve "Sin fecha"),
+  // null = el equipo respondió pero no valida, 'respaldo' = no se pudo consultar (se usa el snapshot guardado)
+  const [fechaEquipo, setFechaEquipo] = useState<number | null | 'respaldo' | undefined>(undefined)
+  const hornoIdFecha = horno?.hornoId ?? ''
+  const e0 = historial[0]
+  const e0Ts = e0?.timestamp ?? 0
+  const e0Programa = e0?.programa ?? ''
+  const e0Horas = e0?.duracionHoras ?? 0
+  const e0Min = e0?.duracionMinutos ?? 0
+  const e0TempMax = e0?.tempMax ?? 0
+  const hayE0SinFecha = !!e0 && !fechaHistorialValida(e0Ts)
+  useEffect(() => {
+    setFechaEquipo(undefined)
+    if (!hornoIdFecha || !hayE0SinFecha) return
+    let cancelado = false
+    estimarFechaInicioDesdeEquipo(
+      hornoIdFecha,
+      { programa: e0Programa, tempMax: e0TempMax, duracionHoras: e0Horas, duracionMinutos: e0Min },
+      () => cancelado,
+    )
+      .then(r => { if (!cancelado) setFechaEquipo(r) })
+      .catch(() => { if (!cancelado) setFechaEquipo('respaldo') })
+    return () => { cancelado = true }
+  }, [hornoIdFecha, hayE0SinFecha, e0Ts, e0Programa, e0Horas, e0Min, e0TempMax])
+
   const alternarExpandido = (id: string) => {
     setExpandido(prev => {
       const nuevo = new Set(prev)
@@ -172,9 +198,11 @@ export function HistorialPage() {
           {historial.map((item, idx) => {
             const info = MOTIVO_INFO[item.motivo] ?? { texto: item.motivo || 'Desconocido', color: 'text-neutral-400' }
             const abierta = expandido.has(item.id)
-            // Solo la más reciente sin fecha: si el snapshot la respalda, se muestra la fecha estimada (no se guarda)
-            const fechaEstimada = idx === 0 && !fechaHistorialValida(item.timestamp)
-              ? fechaEstimadaEntrada(item, snapshotHorno)
+            // Solo la más reciente sin fecha: fecha estimada con el t0 del equipo; si no respondió, con el
+            // snapshot guardado (no se guarda nada)
+            const fechaEstimada = idx !== 0 || fechaHistorialValida(item.timestamp) ? null
+              : typeof fechaEquipo === 'number' ? fechaEquipo
+              : fechaEquipo === 'respaldo' ? fechaEstimadaEntrada(item, snapshotHorno)
               : null
 
             return (

@@ -14,7 +14,11 @@ export const maxTempReal = (historial: { temp: number }[]) =>
 // La entrada cubre la horneada completa; la curva puede ser solo un tramo
 export const tempMaxPlausible = (tempMaxEntrada: number, maxReal: number) => tempMaxEntrada >= maxReal - 10
 
-interface EntradaHistorial {
+// Duración de la curva vs la de la entrada: dentro de max(10 min, 10 %)
+export const duracionCoincide = (durEntradaMin: number, durCurvaMin: number) =>
+  Math.abs(durEntradaMin - durCurvaMin) <= Math.max(10, durEntradaMin * 0.1)
+
+export interface EntradaHistorial {
   programa: string
   tempMax: number
   duracionHoras: number
@@ -34,6 +38,13 @@ export function fechaEstimadaEntrada(entrada: EntradaHistorial, snap: Snapshot |
   const durSnap = snap.historialTemp.length > 1
     ? (snap.historialTemp[snap.historialTemp.length - 1].t - snap.historialTemp[0].t) / 60000
     : 0
-  if (Math.abs(durEntrada - durSnap) > Math.max(10, durEntrada * 0.1)) return null
+  if (!duracionCoincide(durEntrada, durSnap)) return null
   return snap.tInicio
+}
+
+// Validación de la entrada contra el FINAL de la curva del equipo (último punto): duración de la
+// curva (minuto m del último punto) y temperatura del último punto <= tempMax + 10 °C. Pura.
+export function curvaCoincideConEntrada(entrada: EntradaHistorial, ultimoMinuto: number, ultimaTemp: number): boolean {
+  const durEntrada = entrada.duracionHoras * 60 + entrada.duracionMinutos
+  return duracionCoincide(durEntrada, ultimoMinuto) && ultimaTemp <= entrada.tempMax + 10
 }

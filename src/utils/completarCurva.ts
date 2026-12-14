@@ -3,6 +3,11 @@ import type { Snapshot } from '../store/hornoStore'
 import { paginarCurvaCompleta, getCurva, postHora } from '../services/hornoService'
 import type { CurvaPaginada, CurvaFirmware } from '../services/hornoService'
 import { STORAGE_KEYS } from './constants'
+import { esProcesoActivo } from '../types/horno'
+import { pasoActivo } from './programado'
+import { calcularCurvaPrograma } from './curvaTeorica'
+import { curvaCoincideConEntrada, maxTempReal } from './entradaSinFecha'
+import type { EntradaHistorial } from './entradaSinFecha'
 
 // Completa la curva guardada en la app con la RAM del controlador. Lo usan la exportación
 // (preparaExport) y HornoPage al abrir con el horno inactivo (horneada que terminó con la app cerrada).
@@ -12,8 +17,11 @@ import { STORAGE_KEYS } from './constants'
 export const TOPE_PAGINA_MS = 8000
 export const TOPE_GLOBAL_MS = 40000
 
-// Misma horneada sin epoch: el t0 del equipo y el guardado pueden diferir hasta esto
-const TOLERANCIA_T0_MS = 60000
+// Misma horneada sin epoch: el t0 del equipo y el guardado pueden diferir hasta esto.
+// 5 min (igual que el umbral de rebasarCurva): el ancla que guarda la app sale de minutos enteros del
+// equipo y puede diferir cerca de 1 min del t0 real del firmware; con 60 s una horneada legítima
+// saldría como 'otra_horneada'. Dos horneadas del mismo horno no arrancan a menos de 5 min una de otra.
+const TOLERANCIA_T0_MS = 5 * 60000
 // Misma horneada sin epoch ni t0: el primer punto de ambos lados debe coincidir en temperatura
 const TOLERANCIA_PRIMER_PUNTO = 3
 
@@ -47,7 +55,7 @@ function leerMeta(hornoId: string): { epoch?: number; t0?: number } | null {
 
 // ¿La curva del equipo es de la misma horneada que la guardada?
 // 1) Epoch válido de los dos lados: igual = misma, distinto = otra.
-// 2) Sin epoch válido en alguno: t0 del equipo vs t0 guardado (tolerancia 60 s).
+// 2) Sin epoch válido en alguno: t0 del equipo vs t0 guardado (tolerancia 5 min).
 // 3) Sin t0 usable: temperatura del primer punto (±3 °C).
 // Sin datos locales no hay nada que proteger: vale.
 export function verificarMismaHorneada(
@@ -94,6 +102,22 @@ interface OpcionesCompletar {
   primeraPagina?: CurvaFirmware
 }
 
+export const t0Valido = (t: number | undefined): t is number => t !== undefined && t > UNIX_MINIMO
+
+// El equipo no tiene hora: se le manda la del celular (el firmware la ignora si ya hay NTP) y se
+// relee UNA vez la página 0 de /curva para leer su t0. Devuelve el t0 nuevo (seg) o undefined si
+// falla, sigue inválido o la curva ya es de otra horneada (epoch distinto). Sin reintentos.
+export async function sincronizarHoraEquipo(hornoId: string, epochCurva: number): Promise<number | undefined> {
+  try {
+    await postHora(hornoId, Math.floor(Date.now() / 1000))
+    const nueva = await getCurva(hornoId, 0, TOPE_PAGINA_MS)
+    if (nueva.epoch === epochCurva && t0Valido(nueva.t0)) return nueva.t0
+  } catch (e) {
+    console.warn('[CURVA_HORA] no se pudo sincronizar la hora del equipo', e)
+  }
+  return undefined
+}
+
 function resultado(estado: EstadoCompletar, snap: Snapshot | null, extra: Partial<ResultadoCompletar> = {}): ResultadoCompletar {
   return { estado, snap, agregados: 0, parcial: false, ultimoMinuto: null, puntosBajados: 0, puntosEquipo: 0, fechaDesdeT0: false, ...extra }
 }
@@ -130,17 +154,9 @@ export async function completarCurvaEquipo(
   // Sin hora en el equipo (epoch inválido y sin t0): se le manda la del celular (el firmware la ignora si
   // ya tiene NTP) y se relee UNA vez la primera página para leer t0. Los puntos ya bajados siguen
   // valiendo (m es relativo al inicio de la curva). Si falla o t0 sigue inválido, se sigue sin inventar fecha.
-  const t0Valido = (t: number | undefined): t is number => t !== undefined && t > UNIX_MINIMO
   let t0Equipo = pag.t0
   if (pag.epoch <= UNIX_MINIMO && !t0Valido(t0Equipo) && !opciones.cancelar?.v) {
-    try {
-      await postHora(hornoId, Math.floor(Date.now() / 1000))
-      const nueva = await getCurva(hornoId, 0, TOPE_PAGINA_MS)
-      // Misma curva (mismo epoch/ID de sesión); si no, es otra horneada y no sirve
-      if (nueva.epoch === pag.epoch && t0Valido(nueva.t0)) t0Equipo = nueva.t0
-    } catch (e) {
-      console.warn('[CURVA_HORA] no se pudo sincronizar la hora del equipo', e)
-    }
+    t0Equipo = (await sincronizarHoraEquipo(hornoId, pag.epoch)) ?? t0Equipo
   }
   const fechaDesdeT0 = pag.epoch <= UNIX_MINIMO && t0Valido(t0Equipo)
   info.fechaDesdeT0 = fechaDesdeT0
@@ -228,6 +244,7 @@ export async function completarCurvaAlAbrir(hornoId: string, onEstado?: (bajando
   const sinNada = snapAntes === null && (inicial.historialTemps[hornoId]?.length ?? 0) === 0
   let bajando = false
   let snapshotFinal = false
+  let reconstruir = false
   try {
     // Sonda: una página para saber el total, el epoch y si es la misma horneada
     let sonda: CurvaFirmware
@@ -245,7 +262,11 @@ export async function completarCurvaAlAbrir(hornoId: string, onEstado?: (bajando
     const incompleto = snapAntes === null
       || snapAntes.terminada !== true
       || sonda.total > (snapAntes.puntosEquipo ?? snapAntes.historialTemp.length)
-    if (!incompleto) return
+    if (!incompleto) {
+      // Lo guardado ya estaba completo: igual puede faltar la teórica (snapshot 'directa' sin programa)
+      reconstruir = true
+      return
+    }
 
     bajando = true
     onEstado?.(true)
@@ -261,10 +282,93 @@ export async function completarCurvaAlAbrir(hornoId: string, onEstado?: (bajando
       // Lo guardado ya cubre al equipo y el estado actual es inactivo: confirma el final
       persistirSnapshot(hornoId, { ...snapAntes, terminada: true, puntosEquipo: sonda.total })
     }
+    reconstruir = res.estado === 'ok' || res.estado === 'sin_novedad'
   } finally {
     if (bajando) onEstado?.(false)
     // Sin snapshot previo y sin poder completar: igual limpia ancla/teórica residuales (como antes)
     if (sinNada && !snapshotFinal) useHornoStore.getState().clearCurvaTeorica()
+    if (reconstruir) await reconstruirTeoricaPorNombre(hornoId)
+  }
+}
+
+// Horneadas para las que ya se intentó reconstruir la teórica en esta sesión de la app (vale también si falló)
+const intentosTeorica = new Set<string>()
+// Tolerancia entre la temperatura máxima del programa por nombre y la máxima real de la curva
+const TOLERANCIA_MAX_PROGRAMA = 30
+
+// Snapshot terminado 'directa' sin programa (app abierta después del fin, o navegador que no vio la
+// horneada): el gráfico mostraba solo la curva real. Se busca el programa por nombre en el historial
+// del equipo (resolverProgramaDesdeHistorial) y, si su temperatura máxima es coherente con la real
+// (±30 °C: en Conexión Directa el equipo nombra la entrada con el último programa elegido, que puede
+// no haber corrido), se guarda el snapshot en modo 'programa' con las marcas del resultado, para que
+// la exportación siga avisando "programa tomado por nombre". Una vez por horno y sesión; sin errores visibles.
+async function reconstruirTeoricaPorNombre(hornoId: string): Promise<void> {
+  try {
+    const snap = useHornoStore.getState().snapshots[hornoId] ?? null
+    if (!snap || snap.terminada !== true || snap.programa !== null || snap.historialTemp.length === 0) return
+    if (intentosTeorica.has(hornoId)) return
+    intentosTeorica.add(hornoId)
+    // Import dinámico: exportarInforme importa preparaExport, que importa este módulo (evita el ciclo)
+    const { resolverProgramaDesdeHistorial } = await import('./exportarInforme')
+    const r = await resolverProgramaDesdeHistorial(hornoId, snap)
+    if (!r || !r.programa) return
+    const pasos = r.programa.pasos.filter(pasoActivo)
+    if (pasos.length === 0) return
+    const maxPrograma = Math.max(...pasos.map(p => p.temperatura))
+    if (Math.abs(maxPrograma - maxTempReal(snap.historialTemp)) > TOLERANCIA_MAX_PROGRAMA) {
+      console.warn('[TEORICA_NOMBRE] el programa por nombre no coincide con la temperatura real, no se reconstruye')
+      return
+    }
+    // Mismo formato que un snapshot normal de modo programa: calcularCurvaPrograma (con tramo antepuesto
+    // en arranque en caliente). Si la curva arranca a mitad del programa, queda la teórica alineada del resultado.
+    const puntosTeoricos = r.pasoInicial === undefined
+      ? calcularCurvaPrograma(r.programa.pasos, snap.historialTemp[0].temp, snap.tInicio)
+      : r.puntosTeoricos
+    // El snapshot pudo cambiar mientras se pedía el historial
+    const actual = useHornoStore.getState().snapshots[hornoId] ?? null
+    if (!actual || actual.programa !== null) return
+    persistirSnapshot(hornoId, {
+      ...actual,
+      modo: 'programa',
+      programa: r.programa,
+      puntosTeoricos,
+      programaDesdeHistorial: true,
+      ...(r.programaOrigenSinFecha ? { programaOrigenSinFecha: true } : {}),
+      ...(r.pasoInicial !== undefined ? { pasoInicial: r.pasoInicial, anclaT: r.anclaT, anclaTemp: r.anclaTemp } : {}),
+    })
+  } catch (e) {
+    console.warn('[TEORICA_NOMBRE] no se pudo reconstruir', e)
+  }
+}
+
+// Fecha de inicio (ms) de la entrada más reciente "Sin fecha" del historial, tomada del t0 del equipo
+// (no depende de que este navegador haya visto la horneada). 'respaldo' = no se pudo consultar (equipo sin
+// respuesta, proceso activo o corte de luz pendiente: /curva sería de otra horneada) → usar el snapshot.
+// null = el equipo respondió pero no hay hora o la curva no coincide con la entrada. Solo se dibuja.
+export async function estimarFechaInicioDesdeEquipo(
+  hornoId: string,
+  entrada: EntradaHistorial,
+  cancelado: () => boolean,
+): Promise<number | null | 'respaldo'> {
+  const ocupado = () => {
+    const est = useHornoStore.getState().estados[hornoId]
+    return esProcesoActivo(est?.estado ?? null) || !!est?.corteLuz
+  }
+  if (ocupado()) return 'respaldo'
+  try {
+    const p0 = await getCurva(hornoId, 0, TOPE_PAGINA_MS)
+    if (cancelado() || ocupado()) return 'respaldo'
+    let t0 = p0.t0
+    if (p0.epoch <= UNIX_MINIMO && !t0Valido(t0)) t0 = await sincronizarHoraEquipo(hornoId, p0.epoch)
+    if (!t0Valido(t0) || !(p0.total > 0)) return null
+    const ult = p0.total <= p0.pts.length ? p0 : await getCurva(hornoId, p0.total - 1, TOPE_PAGINA_MS)
+    if (cancelado() || ocupado()) return 'respaldo'
+    if (ult.epoch !== p0.epoch) return null // arrancó otra horneada mientras tanto
+    const ultimo = ult.pts[ult.pts.length - 1]
+    if (!ultimo || !curvaCoincideConEntrada(entrada, ultimo.m, ultimo.t)) return null
+    return t0 * 1000
+  } catch {
+    return 'respaldo'
   }
 }
 

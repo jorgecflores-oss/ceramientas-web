@@ -1067,6 +1067,11 @@ export function HornoPage() {
           ultimoYMax={ultimoYMax}
           snapshot={snapshot}
         />
+        {!enProceso && snapshot?.programaDesdeHistorial && (
+          <p className="text-xs text-neutral-500 mt-2">
+            Teórica reconstruida por nombre del programa. Puede diferir si lo editaste después.
+          </p>
+        )}
       </div>
 
       {/* Sin respuesta del controlador (LWT): el banner se va solo cuando llega "1" */}
