@@ -1,21 +1,22 @@
-import { useHornoStore, anclaCurva, anclaGuardada, UNIX_MINIMO } from '../store/hornoStore'
+import { useHornoStore, anclaGuardada, UNIX_MINIMO } from '../store/hornoStore'
 import type { Snapshot } from '../store/hornoStore'
-import { paginarCurvaCompleta, getEventosCompletos } from '../services/hornoService'
+import { getEventosCompletos } from '../services/hornoService'
 import type { EventoFirmware, RespEventos } from '../services/hornoService'
-import { STORAGE_KEYS } from './constants'
+import { completarCurvaEquipo, TOPE_PAGINA_MS, TOPE_GLOBAL_MS } from './completarCurva'
+import type { EstadoCompletar } from './completarCurva'
 
-// Tope de espera de cada consulta al controlador al exportar (curva y eventos por separado).
-const TIMEOUT_MS = 5000
+// Tope de la consulta de eventos (la curva tiene el suyo: por página y global, en completarCurva).
+const TOPE_EVENTOS_MS = 5000
 // Hueco entre puntos reales a partir del cual se avisa
 const HUECO_MIN = 3
 
-type EstadoCompletar = 'ok' | 'sin_respuesta' | 'vacio' | 'otra_horneada' | 'no_verificable'
+type MotivoFalla = Exclude<EstadoCompletar, 'ok' | 'sin_novedad'>
 
-const MOTIVO_NO_COMPLETA: Record<Exclude<EstadoCompletar, 'ok'>, string> = {
-  sin_respuesta: 'el controlador no respondio en 5 s',
+const MOTIVO_NO_COMPLETA: Record<MotivoFalla, string> = {
+  sin_respuesta: `el controlador no respondio (tope de ${TOPE_PAGINA_MS / 1000} s por pagina y ${TOPE_GLOBAL_MS / 1000} s en total)`,
   vacio: 'el controlador no tiene curva en RAM (se reinicio o ya no guarda esta horneada)',
   otra_horneada: 'el controlador ya tiene otra horneada en su curva',
-  no_verificable: 'no se pudo verificar que la curva del controlador sea la misma horneada (sin fecha de inicio valida)',
+  no_verificable: 'no se pudo verificar que la curva del controlador sea la misma horneada (sin fecha de inicio valida y el primer punto no coincide)',
 }
 
 export interface ExtraExport {
@@ -56,65 +57,6 @@ function conTimeout<T>(p: Promise<T>, ms: number, cancelar: { v: boolean }): Pro
   return Promise.race([p, tope]).finally(() => { if (timer !== undefined) clearTimeout(timer) })
 }
 
-interface ResultadoCompletar {
-  estado: EstadoCompletar
-  snap: Snapshot
-  agregados: number
-}
-
-// Pide al controlador la curva completa y la fusiona con las mismas acciones del store que usa la
-// app abierta (rebasarCurva + reemplazarCurvaCompleta: conserva lo previo al buffer del equipo, mantiene
-// ancla y rebase). Solo si la curva del equipo es de la misma horneada (mismo epoch): si no, no toca nada.
-async function completarCurva(hornoId: string, snap: Snapshot, cancelar: { v: boolean }): Promise<ResultadoCompletar> {
-  const sin = (estado: EstadoCompletar): ResultadoCompletar => ({ estado, snap, agregados: 0 })
-  let pag: Awaited<ReturnType<typeof paginarCurvaCompleta>>
-  try {
-    pag = await paginarCurvaCompleta(hornoId, cancelar)
-  } catch {
-    return sin('sin_respuesta')
-  }
-  if (cancelar.v) return sin('sin_respuesta')
-  const store = useHornoStore.getState()
-  const epochStore = store.curvaEpochMap[hornoId] ?? null
-  if (pag.epoch <= UNIX_MINIMO || epochStore === null) return sin('no_verificable')
-  if (epochStore !== pag.epoch) return sin('otra_horneada')
-  if (pag.pts.length === 0) return sin('vacio')
-
-  const respAncla = { epoch: pag.epoch, t0: pag.t0 }
-  const anclaAntes = anclaGuardada(store.tIniciosMap[hornoId], hornoId, pag.epoch)
-  const rebasado = store.rebasarCurva(hornoId, respAncla, pag.pts[0].m)
-  const anclaReal = anclaCurva(respAncla) ?? anclaAntes ?? snap.tInicio
-  useHornoStore.getState().reemplazarCurvaCompleta(hornoId, pag.epoch, pag.desde, anclaReal, pag.pts, pag.f)
-
-  const s2 = useHornoStore.getState()
-  let hist = s2.historialTemps[hornoId] ?? []
-  if (hist.length === 0) return sin('vacio')
-  const anclaDespues = s2.tIniciosMap[hornoId] ?? anclaReal
-  // Si el rebase movio el origen del reloj, la teorica del snapshot (anclada al origen viejo) se corre igual
-  const delta = rebasado && anclaAntes !== null ? anclaDespues - anclaAntes : 0
-  const previos = snap.historialTemp.map(p => ({ t: p.t + delta, temp: p.temp }))
-  // Red de seguridad: si el store perdio el tramo inicial que el snapshot si tenia, se antepone
-  if (previos.length > 0 && previos[0].t < hist[0].t - 60000) {
-    hist = [...previos.filter(p => p.t < hist[0].t), ...hist]
-  }
-  const ultimoT = hist[hist.length - 1].t
-  const tInicio = hist[0].t
-  const nuevo: Snapshot = {
-    ...snap,
-    historialTemp: hist,
-    puntosTeoricos: delta !== 0 ? snap.puntosTeoricos.map(p => ({ ...p, t: p.t + delta })) : snap.puntosTeoricos,
-    tInicio,
-    xAhoraFinal: (ultimoT - tInicio) / 60000,
-  }
-  // La pantalla muestra la curva completa (con programa y teorica intactos)
-  try { localStorage.setItem(STORAGE_KEYS.SNAPSHOT(hornoId), JSON.stringify(nuevo)) } catch { /* sin storage: queda en memoria */ }
-  useHornoStore.setState(s => ({
-    snapshots: { ...s.snapshots, [hornoId]: nuevo },
-    ...(s.hornoActivoId === hornoId ? { snapshot: nuevo } : {}),
-  }))
-  return { estado: 'ok', snap: nuevo, agregados: Math.max(0, hist.length - snap.historialTemp.length) }
-}
-
 // Eventos: ordenados por seq (orden en que se registraron) y sin repetidos identicos.
 function normalizarEventos(ev: EventoFirmware[]): EventoFirmware[] {
   const ordenados = [...ev].sort((a, b) => a.q - b.q)
@@ -139,27 +81,30 @@ export function fmtHora(epochSeg: number): string {
 export async function prepararExportacion(hornoId: string, snapOriginal: Snapshot): Promise<{ snap: Snapshot; extra: ExtraExport }> {
   const avisos: string[] = []
 
-  // 1. Completar la curva desde la RAM del controlador (tope 5 s)
+  // 1. Completar la curva desde la RAM del controlador (tope 8 s por pagina, 40 s en total;
+  // si se corta, se fusiona lo ya bajado)
   const cancelarC = { v: false }
-  let comp: ResultadoCompletar
+  let comp: Awaited<ReturnType<typeof completarCurvaEquipo>>
   try {
-    const r = await conTimeout(completarCurva(hornoId, snapOriginal, cancelarC), TIMEOUT_MS, cancelarC)
-    comp = r === 'timeout' ? { estado: 'sin_respuesta', snap: snapOriginal, agregados: 0 } : r
+    comp = await completarCurvaEquipo(hornoId, snapOriginal, { cancelar: cancelarC })
   } catch {
-    comp = { estado: 'sin_respuesta', snap: snapOriginal, agregados: 0 }
+    comp = { estado: 'sin_respuesta', snap: snapOriginal, agregados: 0, parcial: false, ultimoMinuto: null, puntosBajados: 0, puntosEquipo: 0 }
   }
   const completoOk = comp.estado === 'ok'
-  const snap: Snapshot = { ...comp.snap, historialTemp: limpiarPuntos(comp.snap.historialTemp) }
+  // 'sin_novedad': lo guardado ya cubre todo lo que tiene el equipo, no es una falla
+  const sinFalla = completoOk || comp.estado === 'sin_novedad'
+  const snapCompletado = comp.snap ?? snapOriginal
+  const snap: Snapshot = { ...snapCompletado, historialTemp: limpiarPuntos(snapCompletado.historialTemp) }
   const datos = snap.historialTemp
-  const datosIncompletos = !completoOk && comp.snap.terminada !== true
+  const datosIncompletos = (completoOk && comp.parcial) || (!sinFalla && snapCompletado.terminada !== true)
 
-  // 2. Eventos de la horneada (tope 5 s). No se piden si el controlador no respondio (offline) ni si
+  // 2. Eventos de la horneada (tope propio). No se piden si el controlador no respondio (offline) ni si
   // ya tiene otra horneada: sus eventos serian de esa otra.
   let resp: RespEventos | null = null
   if (comp.estado !== 'sin_respuesta' && comp.estado !== 'otra_horneada') {
     const cancelarE = { v: false }
     try {
-      const r = await conTimeout(getEventosCompletos(hornoId, cancelarE), TIMEOUT_MS, cancelarE)
+      const r = await conTimeout(getEventosCompletos(hornoId, cancelarE), TOPE_EVENTOS_MS, cancelarE)
       resp = r === 'timeout' ? null : r
     } catch {
       resp = null
@@ -181,11 +126,14 @@ export async function prepararExportacion(hornoId: string, snapOriginal: Snapsho
   const offsetMin = ancla !== null && datos.length > 0 ? Math.max(0, (datos[0].t - ancla) / 60000) : 0
 
   // 4. Avisos
-  if (!completoOk) {
-    avisos.push(`AVISO: no se pudo completar la curva desde el controlador (${MOTIVO_NO_COMPLETA[comp.estado as Exclude<EstadoCompletar, 'ok'>]}). Se exportan los datos guardados en la app.`)
+  if (!sinFalla) {
+    avisos.push(`AVISO: no se pudo completar la curva desde el controlador (${MOTIVO_NO_COMPLETA[comp.estado as MotivoFalla]}). Se exportan los datos guardados en la app.`)
   }
   if (completoOk && comp.agregados > 0) {
     avisos.push(`AVISO: ${comp.agregados} puntos completados desde el controlador.`)
+  }
+  if (completoOk && comp.parcial) {
+    avisos.push(`AVISO: curva completada hasta el minuto ${comp.ultimoMinuto} del reloj de horneada (${comp.puntosBajados} de ${comp.puntosEquipo} puntos del controlador): la consulta se corto por tiempo. Los datos pueden terminar antes que la horneada.`)
   }
   if (datosIncompletos && datos.length > 0) {
     const ult = datos[datos.length - 1]

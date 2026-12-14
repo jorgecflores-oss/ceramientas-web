@@ -55,6 +55,9 @@ export interface Snapshot {
   // true = el snapshot se armó con el estado del horno ya en un estado terminal (la app vio el
   // final de la horneada). Ausente/false = no confirmada: la exportación avisa si faltan datos.
   terminada?: boolean
+  // Total de puntos que tenía la curva del controlador cuando se completó desde él (bajada completa).
+  // Evita volver a bajar la misma curva en cada apertura cuando lo guardado quedó con menos puntos (downsample).
+  puntosEquipo?: number
 }
 
 interface HornoState {

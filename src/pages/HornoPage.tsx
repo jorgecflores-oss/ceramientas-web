@@ -16,6 +16,7 @@ import type { PuntoCurva, Programa } from '../types/horno'
 import { esProcesoActivo, esProgramaActivo } from '../types/horno'
 import { exportarInformeHorneada, exportarCurvaHorno, resolverProgramaDesdeHistorial } from '../utils/exportarInforme'
 import { prepararExportacion } from '../utils/preparaExport'
+import { completarCurvaAlAbrir, bajarCurvaHastaTotal } from '../utils/completarCurva'
 import type { ExtraExport } from '../utils/preparaExport'
 
 function mesetaRestante(puntos: PuntoCurva[], ahora: number): { restanteMin: number; progreso: number } | null {
@@ -103,6 +104,8 @@ export function HornoPage() {
   const [modalConfirmarTermocupla, setModalConfirmarTermocupla] = useState(false)
   const [modalNtfy, setModalNtfy]               = useState(false)
   const [exportando, setExportando]             = useState(false)
+  // true mientras se baja la curva del equipo en segundo plano (apertura con el horno inactivo, fin de horneada)
+  const [completandoCurva, setCompletandoCurva]   = useState(false)
   const [toasts, setToasts] = useState<{ id: number; msg: string; tipo: 'info' | 'warn' | 'error' }[]>([])
   // LWT del firmware (topic /online). Sin dato (firmware viejo) = null = no se muestra nada.
   const onlineMQTT = useHornoStore((s) => hornoId ? s.onlineMQTT[hornoId] ?? null : null)
@@ -509,6 +512,14 @@ export function HornoPage() {
     }
   }
 
+  // Marca la bajada de curva en segundo plano: texto "Completando curva…" y frena los polls
+  // incrementales de /curva mientras corre (igual que resincronizarCurvaReal)
+  function enSegundoPlanoCurva(bajando: boolean) {
+    if (bajando) resyncEnCursoRef.current++
+    else resyncEnCursoRef.current = Math.max(0, resyncEnCursoRef.current - 1)
+    setCompletandoCurva(bajando)
+  }
+
   async function resincronizarCurvaReal(hornoId: string, tAncla: number): Promise<number | null> {
     resyncEnCursoRef.current++
     try {
@@ -833,11 +844,12 @@ export function HornoPage() {
         // reconstruya la curva desde el principio del programa.
         useHornoStore.getState().flushHistorial()
       } else if (hornoId) {
-        const desde = useHornoStore.getState().curvaDesdeMap[hornoId] ?? 0
-        getCurva(hornoId, desde)
-          .then(resp => useHornoStore.getState().aplicarCurvaFirmware(hornoId, resp))
+        // Pagina hasta cubrir el total del equipo (antes pedía una sola página de 150 puntos)
+        enSegundoPlanoCurva(true)
+        bajarCurvaHastaTotal(hornoId)
           .catch(e => console.error('[CURVA_FINAL]', e))
           .finally(() => {
+            enSegundoPlanoCurva(false)
             clearCurvaTeorica()
             useHornoStore.getState().flushHistorial()
           })
@@ -846,15 +858,15 @@ export function HornoPage() {
         useHornoStore.getState().flushHistorial()
       }
     } else if (prev === null && actualInactivo) {
-      if (hornoId && !useHornoStore.getState().snapshots[hornoId]) {
-        const histoLocal = useHornoStore.getState().historialTemps[hornoId] ?? []
-        if (histoLocal.length > 0) {
-          clearCurvaTeorica()
-        } else {
-          getCurva(hornoId, 0)
-            .then(resp => useHornoStore.getState().aplicarCurvaFirmware(hornoId, resp))
+      if (hornoId) {
+        const st = useHornoStore.getState()
+        // Historial local sin snapshot: se arma el snapshot con lo que hay y se completa abajo
+        if (!st.snapshots[hornoId] && (st.historialTemps[hornoId]?.length ?? 0) > 0) clearCurvaTeorica()
+        // Horno inactivo (no activo ni con corte de luz esperando decisión): completar en segundo
+        // plano lo que falte desde el equipo (horneada que terminó con la app cerrada)
+        if (!estado?.corteLuz) {
+          completarCurvaAlAbrir(hornoId, enSegundoPlanoCurva)
             .catch(e => console.error('[CURVA_RECUPERACION]', e))
-            .finally(() => clearCurvaTeorica())
         }
       }
     }
@@ -1139,6 +1151,10 @@ export function HornoPage() {
             PARAR
           </button>
         </div>
+      )}
+
+      {completandoCurva && (
+        <p className="text-center text-xs text-neutral-400 mb-2">Completando curva…</p>
       )}
 
       {!enProceso && snapshot && (

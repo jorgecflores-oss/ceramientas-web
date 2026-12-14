@@ -61,8 +61,8 @@ export async function deleteHistorial(hornoId: string) {
   return (await hornoRequest(hornoId, 'historial', 'DELETE')).data
 }
 
-export async function getCurva(hornoId: string, desde: number = 0) {
-  return (await hornoRequest(hornoId, `curva?desde=${desde}`, 'GET')).data as {
+export async function getCurva(hornoId: string, desde: number = 0, mqttTimeoutMs?: number) {
+  return (await hornoRequest(hornoId, `curva?desde=${desde}`, 'GET', undefined, mqttTimeoutMs)).data as {
     epoch: number
     t0?: number
     total: number
@@ -74,26 +74,75 @@ export async function getCurva(hornoId: string, desde: number = 0) {
 
 export type CurvaFirmware = Awaited<ReturnType<typeof getCurva>>
 
+export interface OpcionesPaginado {
+  // `cancelar.v = true` corta antes de la siguiente página
+  cancelar?: { v: boolean }
+  // Tope de cada página (ms). Sin valor: sin tope propio.
+  topePaginaMs?: number
+  // Tope de todo el paginado (ms). Sin valor: sin tope global.
+  topeGlobalMs?: number
+  // Primera página ya pedida (sonda): se reusa en vez de pedirla de nuevo
+  primeraPagina?: CurvaFirmware
+}
+
+export interface CurvaPaginada {
+  epoch: number
+  t0?: number
+  total: number
+  f: number
+  desde: number
+  pts: { m: number; t: number }[]
+  // true = se cortó (tope, cancelación o error) antes de cubrir `total`: pts es el tramo inicial bajado
+  parcial: boolean
+}
+
 // Curva completa del equipo (RAM del controlador): pagina /curva?desde=N hasta cubrir `total`.
 // Mismo loop que usaba resincronizarCurvaReal (HornoPage) y que reusa la exportación.
-// `cancelar.v = true` corta antes de la siguiente página (timeout del llamador).
+// Si se corta con páginas ya bajadas, las devuelve (parcial = true) en vez de descartarlas;
+// si se corta sin ninguna, tira el error (o lo que haya fallado en la primera).
 export async function paginarCurvaCompleta(
   hornoId: string,
-  cancelar?: { v: boolean }
-): Promise<{ epoch: number; t0?: number; total: number; f: number; desde: number; pts: { m: number; t: number }[] }> {
+  opciones: OpcionesPaginado = {}
+): Promise<CurvaPaginada> {
+  const { cancelar, topePaginaMs, topeGlobalMs, primeraPagina } = opciones
+  const tGlobal = Date.now()
   let desde = 0
   let epoch = 0
   let t0: number | undefined
   let total = 0
   let fPrimera = 1  // curvaFactor de la primera página: si el firmware decima mientras se pagina, el próximo poll lo nota
   let pts: { m: number; t: number }[] = []
+  let parcial = false
   for (let i = 0; i < 15; i++) {
-    if (cancelar?.v) break
+    if (cancelar?.v || (topeGlobalMs !== undefined && Date.now() - tGlobal > topeGlobalMs)) {
+      parcial = pts.length > 0 && desde < total
+      if (pts.length === 0) throw new Error('Paginado de curva cortado sin datos')
+      break
+    }
     const inicio = Date.now()
-    const curva = await getCurva(hornoId, desde).catch(e => {
+    let curva: CurvaFirmware
+    try {
+      if (i === 0 && primeraPagina) {
+        curva = primeraPagina
+      } else {
+        const pedido = getCurva(hornoId, desde, topePaginaMs)
+        if (topePaginaMs === undefined) {
+          curva = await pedido
+        } else {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const tope = new Promise<never>((_, rej) => {
+            timer = setTimeout(() => rej(new Error(`Página de curva sin respuesta en ${topePaginaMs} ms`)), topePaginaMs)
+          })
+          pedido.catch(() => { /* si pierde la carrera, el rechazo tardío no debe quedar sin atender */ })
+          try { curva = await Promise.race([pedido, tope]) } finally { if (timer !== undefined) clearTimeout(timer) }
+        }
+      }
+    } catch (e) {
       console.warn('[CURVA_PAG]', i, 'falló ms', Date.now() - inicio, e)
-      throw e
-    })
+      if (pts.length === 0) throw e
+      parcial = true
+      break
+    }
     console.log('[CURVA_PAG]', i, 'pts', curva.pts.length, 'total', curva.total, 'ms', Date.now() - inicio)
     if (i === 0) fPrimera = curva.f ?? 1
     epoch = curva.epoch
@@ -103,7 +152,7 @@ export async function paginarCurvaCompleta(
     desde = curva.desde + curva.pts.length
     if (curva.pts.length === 0 || desde >= total) break
   }
-  return { epoch, t0, total, f: fPrimera, desde, pts }
+  return { epoch, t0, total, f: fPrimera, desde, pts, parcial }
 }
 
 // Registro persistente de eventos del controlador (firmware con GET /eventos). Un evento por
