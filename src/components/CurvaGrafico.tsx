@@ -503,7 +503,9 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
             {vista && (
               <button
                 onClick={(e) => { e.stopPropagation(); setVista(null) }}
-                className="absolute top-1 right-1 z-10 text-[10px] px-2 py-1 rounded bg-neutral-800/90 border border-neutral-700 text-neutral-300"
+                // Abajo a la derecha, sobre el eje de tiempo: arriba tapaba el final de una curva que sube
+                className="absolute right-2 z-10 text-[10px] px-2 py-1 rounded bg-neutral-800/90 border border-neutral-700 text-neutral-300"
+                style={{ bottom: PAD_BOTTOM + 4 }}
               >
                 ↺ Ver todo
               </button>

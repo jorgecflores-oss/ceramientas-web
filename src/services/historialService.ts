@@ -95,4 +95,5 @@ export async function deleteHistorialAll(hornoId: string): Promise<void> {
   await hornoRequest(hornoId, 'historial', 'DELETE')
   localStorage.removeItem(STORAGE_KEYS.HISTORIAL_CACHE(hornoId))
   localStorage.removeItem(STORAGE_KEYS.HISTORIAL_BORRADOS(hornoId))
+  localStorage.removeItem(STORAGE_KEYS.HISTORIAL_FECHAS(hornoId))
 }

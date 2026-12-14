@@ -1,10 +1,11 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useMemo, useState, useCallback } from 'react'
 import { useHornoStore } from '../store/hornoStore'
 import { SelectorHorno } from '../components/SelectorHorno'
 import { getHistorial, getHistorialCache, deleteHistorialItem, deleteHistorialAll } from '../services/historialService'
 import type { Horneada } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
 import { fechaHistorialValida, fechaEstimadaEntrada } from '../utils/entradaSinFecha'
+import { firmaEntrada, leerFechasGuardadas, guardarFechaEntrada } from '../utils/fechasHistorial'
 import { estimarFechaInicioDesdeEquipo } from '../utils/completarCurva'
 
 const MOTIVO_INFO: Record<string, { texto: string; color: string }> = {
@@ -32,11 +33,9 @@ function formatearFecha(timestamp: number): string {
   })
 }
 
-// "≈ DD/MM HH:MM (estimada)": fecha de inicio tomada del reloj del equipo vía la curva guardada
+// "≈ 13/12/2026, 12:12 (estimada)": mismo formato (con año) que las entradas con fecha. formatearFecha recibe segundos.
 function formatearEstimada(ms: number): string {
-  const d = new Date(ms)
-  const dos = (n: number) => String(n).padStart(2, '0')
-  return `≈ ${dos(d.getDate())}/${dos(d.getMonth() + 1)} ${dos(d.getHours())}:${dos(d.getMinutes())} (estimada)`
+  return `≈ ${formatearFecha(ms / 1000)} (estimada)`
 }
 
 function formatearDuracion(h: number, m: number): string {
@@ -72,7 +71,6 @@ function ModalConfirmar({ titulo, mensaje, onCancelar, onConfirmar }: {
 
 export function HistorialPage() {
   const horno = useHornoStore(s => s.hornoActivo)
-  const snapshotHorno = useHornoStore(s => (s.hornoActivo?.hornoId ? s.snapshots[s.hornoActivo.hornoId] ?? null : null))
 
   const [historial, setHistorial] = useState<Horneada[]>([])
   const [cargando, setCargando] = useState(false)
@@ -100,30 +98,53 @@ export function HistorialPage() {
     cargar()
   }, [cargar, horno?.hornoId])
 
-  // Fecha de la entrada 0 "Sin fecha" según el t0 del equipo: undefined = todavía no se sabe (se ve "Sin fecha"),
-  // null = el equipo respondió pero no valida, 'respaldo' = no se pudo consultar (se usa el snapshot guardado)
-  const [fechaEquipo, setFechaEquipo] = useState<number | null | 'respaldo' | undefined>(undefined)
   const hornoIdFecha = horno?.hornoId ?? ''
+  // Fechas estimadas guardadas en este dispositivo (firma → ms). Solo se usan con fecha inválida.
+  const [fechasGuardadas, setFechasGuardadas] = useState<Record<string, number>>({})
+  useEffect(() => {
+    setFechasGuardadas(hornoIdFecha ? leerFechasGuardadas(hornoIdFecha) : {})
+  }, [hornoIdFecha])
+  // Firmas repetidas en el historial actual: ambiguas, no se aplica ni se guarda fecha para ellas
+  const conteoFirmas = useMemo(() => {
+    const m: Record<string, number> = {}
+    for (const h of historial) { const f = firmaEntrada(h); m[f] = (m[f] ?? 0) + 1 }
+    return m
+  }, [historial])
+
+  // Fecha de la entrada 0 sin fecha ni guardada, calculada en segundo plano (t0 del equipo y, si no
+  // responde, el snapshot): undefined = todavía no se sabe (se ve "Sin fecha"), null = no hay.
+  const [fechaCalculada, setFechaCalculada] = useState<number | null | undefined>(undefined)
   const e0 = historial[0]
   const e0Ts = e0?.timestamp ?? 0
   const e0Programa = e0?.programa ?? ''
   const e0Horas = e0?.duracionHoras ?? 0
   const e0Min = e0?.duracionMinutos ?? 0
   const e0TempMax = e0?.tempMax ?? 0
-  const hayE0SinFecha = !!e0 && !fechaHistorialValida(e0Ts)
+  const e0Firma = e0 ? firmaEntrada(e0) : ''
+  const e0Unica = !!e0 && conteoFirmas[e0Firma] === 1
+  const e0Guardada = e0Unica && fechasGuardadas[e0Firma] !== undefined
+  const hayE0ACalcular = !!e0 && !fechaHistorialValida(e0Ts) && !e0Guardada
   useEffect(() => {
-    setFechaEquipo(undefined)
-    if (!hornoIdFecha || !hayE0SinFecha) return
+    setFechaCalculada(undefined)
+    if (!hornoIdFecha || !hayE0ACalcular) return
     let cancelado = false
-    estimarFechaInicioDesdeEquipo(
-      hornoIdFecha,
-      { programa: e0Programa, tempMax: e0TempMax, duracionHoras: e0Horas, duracionMinutos: e0Min },
-      () => cancelado,
-    )
-      .then(r => { if (!cancelado) setFechaEquipo(r) })
-      .catch(() => { if (!cancelado) setFechaEquipo('respaldo') })
+    const entrada = { programa: e0Programa, tempMax: e0TempMax, duracionHoras: e0Horas, duracionMinutos: e0Min }
+    estimarFechaInicioDesdeEquipo(hornoIdFecha, entrada, () => cancelado)
+      .catch((): 'respaldo' => 'respaldo')
+      .then(r => {
+        if (cancelado) return
+        // Equipo sin respuesta: respaldo con el snapshot guardado
+        const ms = r === 'respaldo'
+          ? fechaEstimadaEntrada(entrada, useHornoStore.getState().snapshots[hornoIdFecha] ?? null)
+          : r
+        setFechaCalculada(ms)
+        // Una sola vez y solo si la firma es única (guardarFechaEntrada no pisa una existente)
+        if (ms !== null && e0Unica && guardarFechaEntrada(hornoIdFecha, e0Firma, ms)) {
+          setFechasGuardadas(leerFechasGuardadas(hornoIdFecha))
+        }
+      })
     return () => { cancelado = true }
-  }, [hornoIdFecha, hayE0SinFecha, e0Ts, e0Programa, e0Horas, e0Min, e0TempMax])
+  }, [hornoIdFecha, hayE0ACalcular, e0Ts, e0Programa, e0Horas, e0Min, e0TempMax, e0Firma, e0Unica])
 
   const alternarExpandido = (id: string) => {
     setExpandido(prev => {
@@ -198,11 +219,13 @@ export function HistorialPage() {
           {historial.map((item, idx) => {
             const info = MOTIVO_INFO[item.motivo] ?? { texto: item.motivo || 'Desconocido', color: 'text-neutral-400' }
             const abierta = expandido.has(item.id)
-            // Solo la más reciente sin fecha: fecha estimada con el t0 del equipo; si no respondió, con el
-            // snapshot guardado (no se guarda nada)
-            const fechaEstimada = idx !== 0 || fechaHistorialValida(item.timestamp) ? null
-              : typeof fechaEquipo === 'number' ? fechaEquipo
-              : fechaEquipo === 'respaldo' ? fechaEstimadaEntrada(item, snapshotHorno)
+            // Fecha inválida: la guardada en este dispositivo (firma única); si no hay, solo para la más
+            // reciente la calculada en segundo plano. El resto queda en "Sin fecha". Solo se dibuja.
+            const firma = firmaEntrada(item)
+            const guardada = conteoFirmas[firma] === 1 ? fechasGuardadas[firma] : undefined
+            const fechaEstimada = fechaHistorialValida(item.timestamp) ? null
+              : guardada !== undefined ? guardada
+              : idx === 0 && typeof fechaCalculada === 'number' ? fechaCalculada
               : null
 
             return (
