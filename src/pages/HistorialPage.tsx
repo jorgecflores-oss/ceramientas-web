@@ -4,6 +4,7 @@ import { SelectorHorno } from '../components/SelectorHorno'
 import { getHistorial, getHistorialCache, deleteHistorialItem, deleteHistorialAll } from '../services/historialService'
 import type { Horneada } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
+import { fechaHistorialValida, fechaEstimadaEntrada } from '../utils/entradaSinFecha'
 
 const MOTIVO_INFO: Record<string, { texto: string; color: string }> = {
   normal:               { texto: '✓ Finalizado normalmente', color: 'text-green-500'  },
@@ -28,6 +29,13 @@ function formatearFecha(timestamp: number): string {
     day: '2-digit', month: '2-digit', year: 'numeric',
     hour: '2-digit', minute: '2-digit',
   })
+}
+
+// "≈ DD/MM HH:MM (estimada)": fecha de inicio tomada del reloj del equipo vía la curva guardada
+function formatearEstimada(ms: number): string {
+  const d = new Date(ms)
+  const dos = (n: number) => String(n).padStart(2, '0')
+  return `≈ ${dos(d.getDate())}/${dos(d.getMonth() + 1)} ${dos(d.getHours())}:${dos(d.getMinutes())} (estimada)`
 }
 
 function formatearDuracion(h: number, m: number): string {
@@ -63,6 +71,7 @@ function ModalConfirmar({ titulo, mensaje, onCancelar, onConfirmar }: {
 
 export function HistorialPage() {
   const horno = useHornoStore(s => s.hornoActivo)
+  const snapshotHorno = useHornoStore(s => (s.hornoActivo?.hornoId ? s.snapshots[s.hornoActivo.hornoId] ?? null : null))
 
   const [historial, setHistorial] = useState<Horneada[]>([])
   const [cargando, setCargando] = useState(false)
@@ -160,9 +169,13 @@ export function HistorialPage() {
         )}
 
         <div className="space-y-2">
-          {historial.map(item => {
+          {historial.map((item, idx) => {
             const info = MOTIVO_INFO[item.motivo] ?? { texto: item.motivo || 'Desconocido', color: 'text-neutral-400' }
             const abierta = expandido.has(item.id)
+            // Solo la más reciente sin fecha: si el snapshot la respalda, se muestra la fecha estimada (no se guarda)
+            const fechaEstimada = idx === 0 && !fechaHistorialValida(item.timestamp)
+              ? fechaEstimadaEntrada(item, snapshotHorno)
+              : null
 
             return (
               <div key={item.id} className="bg-neutral-900 rounded-xl border border-neutral-800 overflow-hidden">
@@ -181,7 +194,9 @@ export function HistorialPage() {
                   <div className="flex-1 min-w-0 pr-2">
                     <p className="font-semibold truncate">{item.programa || 'Programa desconocido'}</p>
                     <p className={`text-xs mt-1 ${info.color}`}>{info.texto}</p>
-                    <p className="text-xs text-neutral-500 mt-1">{formatearFecha(item.timestamp)}</p>
+                    <p className="text-xs text-neutral-500 mt-1">
+                      {fechaEstimada !== null ? formatearEstimada(fechaEstimada) : formatearFecha(item.timestamp)}
+                    </p>
                   </div>
                   <div className="text-right shrink-0 mr-2">
                     <p className="text-orange-500 font-bold text-lg">{item.tempMax || '--'}°C</p>

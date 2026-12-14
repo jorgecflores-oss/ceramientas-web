@@ -1,6 +1,6 @@
-import { useHornoStore, anclaCurva, anclaGuardada, UNIX_MINIMO } from '../store/hornoStore'
+import { useHornoStore, anclaCurva, anclaGuardada, UNIX_MINIMO, UMBRAL_REBASE_MS } from '../store/hornoStore'
 import type { Snapshot } from '../store/hornoStore'
-import { paginarCurvaCompleta, getCurva } from '../services/hornoService'
+import { paginarCurvaCompleta, getCurva, postHora } from '../services/hornoService'
 import type { CurvaPaginada, CurvaFirmware } from '../services/hornoService'
 import { STORAGE_KEYS } from './constants'
 
@@ -30,6 +30,8 @@ export interface ResultadoCompletar {
   ultimoMinuto: number | null
   puntosBajados: number
   puntosEquipo: number
+  // true = el equipo no tenía hora al arrancar (epoch inválido) y la fecha de inicio salió de t0
+  fechaDesdeT0: boolean
 }
 
 type Verificacion = { ok: true } | { ok: false; estado: 'otra_horneada' | 'no_verificable' }
@@ -93,7 +95,7 @@ interface OpcionesCompletar {
 }
 
 function resultado(estado: EstadoCompletar, snap: Snapshot | null, extra: Partial<ResultadoCompletar> = {}): ResultadoCompletar {
-  return { estado, snap, agregados: 0, parcial: false, ultimoMinuto: null, puntosBajados: 0, puntosEquipo: 0, ...extra }
+  return { estado, snap, agregados: 0, parcial: false, ultimoMinuto: null, puntosBajados: 0, puntosEquipo: 0, fechaDesdeT0: false, ...extra }
 }
 
 // Pide al controlador la curva completa y la fusiona con las mismas acciones del store que usa la
@@ -119,24 +121,46 @@ export async function completarCurvaEquipo(
   }
   if (pag.pts.length === 0) return resultado('vacio', snap, { puntosEquipo: pag.total })
 
-  const info = {
+  const info: Partial<ResultadoCompletar> = {
     parcial: pag.parcial,
     ultimoMinuto: pag.pts[pag.pts.length - 1].m,
     puntosBajados: pag.pts.length,
     puntosEquipo: pag.total,
   }
-  const verif = verificarMismaHorneada(hornoId, snap, { epoch: pag.epoch, t0: pag.t0, primeraTemp: pag.pts[0].t })
+  // Sin hora en el equipo (epoch inválido y sin t0): se le manda la del celular (el firmware la ignora si
+  // ya tiene NTP) y se relee UNA vez la primera página para leer t0. Los puntos ya bajados siguen
+  // valiendo (m es relativo al inicio de la curva). Si falla o t0 sigue inválido, se sigue sin inventar fecha.
+  const t0Valido = (t: number | undefined): t is number => t !== undefined && t > UNIX_MINIMO
+  let t0Equipo = pag.t0
+  if (pag.epoch <= UNIX_MINIMO && !t0Valido(t0Equipo) && !opciones.cancelar?.v) {
+    try {
+      await postHora(hornoId, Math.floor(Date.now() / 1000))
+      const nueva = await getCurva(hornoId, 0, TOPE_PAGINA_MS)
+      // Misma curva (mismo epoch/ID de sesión); si no, es otra horneada y no sirve
+      if (nueva.epoch === pag.epoch && t0Valido(nueva.t0)) t0Equipo = nueva.t0
+    } catch (e) {
+      console.warn('[CURVA_HORA] no se pudo sincronizar la hora del equipo', e)
+    }
+  }
+  const fechaDesdeT0 = pag.epoch <= UNIX_MINIMO && t0Valido(t0Equipo)
+  info.fechaDesdeT0 = fechaDesdeT0
+
+  const verif = verificarMismaHorneada(hornoId, snap, { epoch: pag.epoch, t0: t0Equipo, primeraTemp: pag.pts[0].t })
   if (!verif.ok) return resultado(verif.estado, snap, info)
 
   const store = useHornoStore.getState()
   const histAntes = store.historialTemps[hornoId] ?? []
-  const respAncla = { epoch: pag.epoch, t0: pag.t0 }
+  const respAncla = { epoch: pag.epoch, t0: t0Equipo }
   const anclaAntes = anclaGuardada(store.tIniciosMap[hornoId], hornoId, pag.epoch)
   const tUltimoM = pag.pts[pag.pts.length - 1].m
 
   // ¿Aporta algo? Si el último punto del equipo no pasa del último guardado y el factor f no
   // cambió, lo guardado ya cubre lo que sabe el equipo: no se toca nada.
-  const anclaEstimada = anclaCurva(respAncla) ?? anclaAntes ?? snap?.tInicio ?? (Date.now() - tUltimoM * 60000)
+  // Ancla: gana t0 (reloj del equipo) si la guardada difiere en más de 5 min; si no, se conserva la guardada
+  const anclaT0 = anclaCurva(respAncla)
+  const anclaEstimada = anclaT0 !== null
+    ? (anclaAntes !== null && Math.abs(anclaT0 - anclaAntes) <= UMBRAL_REBASE_MS ? anclaAntes : anclaT0)
+    : (anclaAntes ?? snap?.tInicio ?? (Date.now() - tUltimoM * 60000))
   const ultimoEquipoT = anclaEstimada + tUltimoM * 60000
   const ultimosLocales = [
     snap && snap.historialTemp.length > 0 ? snap.historialTemp[snap.historialTemp.length - 1].t : -Infinity,
@@ -146,11 +170,17 @@ export async function completarCurvaEquipo(
   const hayLocal = ultimoLocalT > -Infinity
   const fIgual = pag.f === (store.curvaFactorMap[hornoId] ?? 1)
   if (hayLocal && fIgual && ultimoEquipoT <= ultimoLocalT + 60000) {
+    // Lo guardado ya cubre al equipo; si la fecha salió de t0, el snapshot lo recuerda para el informe
+    if (fechaDesdeT0 && snap && !snap.fechaDesdeT0) {
+      const marcada: Snapshot = { ...snap, fechaDesdeT0: true }
+      persistirSnapshot(hornoId, marcada)
+      return resultado('sin_novedad', marcada, info)
+    }
     return resultado('sin_novedad', snap, info)
   }
 
   const rebasado = store.rebasarCurva(hornoId, respAncla, pag.pts[0].m)
-  const anclaReal = anclaCurva(respAncla) ?? anclaAntes ?? snap?.tInicio ?? anclaEstimada
+  const anclaReal = anclaEstimada
   useHornoStore.getState().reemplazarCurvaCompleta(hornoId, pag.epoch, pag.desde, anclaReal, pag.pts, pag.f)
 
   const s2 = useHornoStore.getState()
@@ -178,6 +208,8 @@ export async function completarCurvaEquipo(
     tInicio,
     xAhoraFinal: (ultimoT - tInicio) / 60000,
     ...(terminada !== undefined ? { terminada } : {}),
+    // tInicio = primer punto de la curva, que con m = 0 es exactamente t0 × 1000 cuando la fecha sale de t0
+    ...(fechaDesdeT0 ? { fechaDesdeT0: true } : {}),
     // Total del equipo que ya se bajó completo: evita volver a bajar lo mismo en cada apertura
     ...(pag.parcial ? {} : { puntosEquipo: pag.total }),
   }

@@ -1,3 +1,4 @@
+import { fechaHistorialValida, maxTempReal, tempMaxPlausible } from './entradaSinFecha'
 import type { Paso } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { getHistorial } from '../services/historialService'
@@ -291,7 +292,7 @@ export async function resolverProgramaDesdeHistorial(hornoId: string, snap: Snap
     }
     if (lista.length === 0) return fallaRecuperacion('el historial del equipo esta vacio')
     // Fecha valida: timestamp no nulo y posterior a 2020 (sin NTP el equipo guarda 0 o epoch chico)
-    const fechaValida = (ts: number) => !!ts && ts >= 1577836800
+    const fechaValida = fechaHistorialValida
     const candidatas = lista.filter(h => {
       const ms = h.timestamp * 1000
       return fechaValida(h.timestamp) && ms >= snap.tInicio - MARGEN_MS && ms <= lastT + MARGEN_MS
@@ -315,9 +316,9 @@ export async function resolverProgramaDesdeHistorial(hornoId: string, snap: Snap
     }
     const nombre = entrada.programa.trim().toLowerCase()
     if (!nombre) return fallaRecuperacion('chequeo nombre: la entrada del historial no tiene nombre de programa')
-    const maxReal = Math.max(...snap.historialTemp.map(p => p.temp))
+    const maxReal = maxTempReal(snap.historialTemp)
     // La entrada cubre la horneada completa; la curva puede ser solo un tramo
-    if (sinFecha && !(entrada.tempMax >= maxReal - 10)) {
+    if (sinFecha && !tempMaxPlausible(entrada.tempMax, maxReal)) {
       return fallaRecuperacion(`fallo validacion de temperatura: tempMax de la entrada ${Math.round(entrada.tempMax)} C, maximo real ${Math.round(maxReal)} C`)
     }
     let programas: Awaited<ReturnType<typeof getProgramas>>

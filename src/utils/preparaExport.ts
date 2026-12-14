@@ -129,6 +129,9 @@ export async function prepararExportacion(hornoId: string, snapOriginal: Snapsho
   if (!sinFalla) {
     avisos.push(`AVISO: no se pudo completar la curva desde el controlador (${MOTIVO_NO_COMPLETA[comp.estado as MotivoFalla]}). Se exportan los datos guardados en la app.`)
   }
+  if (snapCompletado.fechaDesdeT0) {
+    avisos.push('AVISO: fecha de inicio calculada con el reloj del equipo (el equipo no tenia hora al arrancar).')
+  }
   if (completoOk && comp.agregados > 0) {
     avisos.push(`AVISO: ${comp.agregados} puntos completados desde el controlador.`)
   }

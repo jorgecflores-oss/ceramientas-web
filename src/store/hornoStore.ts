@@ -58,6 +58,8 @@ export interface Snapshot {
   // Total de puntos que tenía la curva del controlador cuando se completó desde él (bajada completa).
   // Evita volver a bajar la misma curva en cada apertura cuando lo guardado quedó con menos puntos (downsample).
   puntosEquipo?: number
+  // true = el equipo no tenía hora al arrancar la horneada: la fecha de inicio salió de t0 (reloj del equipo)
+  fechaDesdeT0?: boolean
 }
 
 interface HornoState {
