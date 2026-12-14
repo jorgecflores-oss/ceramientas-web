@@ -2,7 +2,6 @@ import { useState, useEffect, useRef, useMemo, useId } from 'react'
 import type { PuntoCurva } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
-import { ajustarTeoricaPorEtapas } from '../utils/teoricaPorEtapas'
 
 const MAX_HUECO_REAL_MS = 10 * 60 * 1000  // hueco máximo entre puntos reales antes de cortar el trazo
 const PAD_LEFT    = 38
@@ -118,16 +117,9 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
     () => (snapshot ? espaciarMismoMinuto(snapshot.historialTemp) : null),
     [snapshot]
   )
-  // Sin programa en el snapshot la función devuelve la teórica guardada
-  const snapTeorica = useMemo(
-    () => (snapshot && snapPuntos
-      ? ajustarTeoricaPorEtapas(snapshot.programa?.pasos, snapshot.puntosTeoricos, snapPuntos)
-      : null),
-    [snapshot, snapPuntos]
-  )
   const puntosEf: PuntoCurva[] = modoSnapshot && snapPuntos ? snapPuntos : puntos
   const teoricoEf: PuntoCurva[] | undefined = modoSnapshot
-    ? (snapTeorica && snapTeorica.length > 1 ? snapTeorica : undefined)
+    ? (snapshot!.puntosTeoricos.length > 1 ? snapshot!.puntosTeoricos : undefined)
     : (hayTeorica ? puntosTeoricos! : undefined)
   const xAhoraEf: number | undefined = modoSnapshot ? snapshot!.xAhoraFinal : xAhora
   const hayTeoricoEf = teoricoEf && teoricoEf.length > 1
@@ -414,7 +406,7 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
   const yTicks = useMemo(() => {
     if (!vista) {
       const nodeTemps = hayTeoricoEf
-        ? [...new Set(teoricoEf!.filter(p => !p.ancla && !p.intermedio).map(p => Math.round(p.objetivo ?? p.temp)))]
+        ? [...new Set(teoricoEf!.filter(p => !p.ancla).map(p => Math.round(p.temp)))]
         : []
       const all = [Math.round(yMin), ...nodeTemps, Math.round(yMax)]
       const sorted = [...new Set(all)].sort((a, b) => a - b)
@@ -459,8 +451,8 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
   }
 
   const sinDatos = puntosEfFilt.length === 0 && !hayTeoricoEf
-  // El arranque en caliente y los puntos auxiliares no son nodos del programa: sin círculo ni etiqueta
-  const teoNodes = hayTeoricoEf ? teoricoEf!.filter(p => !p.ancla && !p.intermedio) : []
+  // El arranque en caliente no es un nodo del programa: sin círculo ni etiqueta
+  const teoNodes = hayTeoricoEf ? teoricoEf!.filter(p => !p.ancla) : []
   const clipId = `plot-${uid}`
 
   return (
