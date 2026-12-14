@@ -3,6 +3,7 @@ import type { MouseEvent as ReactMouseEvent } from 'react'
 import type { PuntoCurva } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
+import { anclarTeoricaEnPrimerPunto } from '../utils/anclaTeorica'
 
 const MAX_HUECO_REAL_MS = 10 * 60 * 1000  // hueco máximo entre puntos reales antes de cortar el trazo
 const PAD_LEFT    = 38
@@ -43,6 +44,14 @@ function formatHoraRelSeg(ms: number): string {
   return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
+// Para las etiquetas de nodos: al minuto más cercano (46,7 min → "0:47"; 59,6 min → "1:00")
+function formatHoraRelRedondeado(ms: number): string {
+  const totalMin = Math.round(ms / 60000)
+  const h = Math.floor(totalMin / 60)
+  const m = totalMin % 60
+  return `${h}:${String(m).padStart(2, '0')}`
+}
+
 function formatHoraRel(ms: number): string {
   const h = Math.floor(ms / 3600000)
   const m = Math.floor((ms % 3600000) / 60000)
@@ -73,13 +82,14 @@ function ticksRedondos(min: number, max: number, cantidadObjetivo: number): numb
 
 // Mismo criterio para el eje de tiempo, en pasos redondos de minutos/horas.
 const PASOS_MINUTOS = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440]
-function ticksTiempo(minMs: number, maxMs: number, cantidadObjetivo: number): number[] {
+// Las marcas caen en baseMs + k·paso (baseMs = arranque del proceso), no en múltiplos del reloj absoluto
+function ticksTiempo(minMs: number, maxMs: number, cantidadObjetivo: number, baseMs = 0): number[] {
   const rangoMin = (maxMs - minMs) / 60000
   if (rangoMin <= 0) return [minMs]
   const pasoCrudoMin = rangoMin / cantidadObjetivo
   const pasoMin = PASOS_MINUTOS.find(p => p >= pasoCrudoMin) ?? PASOS_MINUTOS[PASOS_MINUTOS.length - 1]
   const pasoMs = pasoMin * 60000
-  const inicio = Math.ceil(minMs / pasoMs) * pasoMs
+  const inicio = baseMs + Math.ceil((minMs - baseMs) / pasoMs) * pasoMs
   const ticks: number[] = []
   for (let v = inicio; v <= maxMs + pasoMs * 1e-6; v += pasoMs) {
     ticks.push(v)
@@ -93,11 +103,13 @@ interface Props {
   xAhora?: number
   ultimoYMax?: number | null
   snapshot?: Snapshot | null
+  // Instante (ms) del arranque del proceso: el cero del eje de tiempo, aunque la teórica dibujada empiece después
+  tCero?: number
 }
 
 interface Vista { tIni: number; tFin: number; yIni: number; yFin: number }
 
-export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snapshot }: Props) {
+export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snapshot, tCero }: Props) {
   const rawId = useId()
   const uid = rawId.replace(/:/g, '')
   const containerRef = useRef<HTMLDivElement>(null)
@@ -127,17 +139,26 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
     () => (snapshot ? espaciarMismoMinuto(snapshot.historialTemp) : null),
     [snapshot]
   )
+  // Solo para dibujar: la teórica del snapshot arranca en el primer punto real (sin programa queda la guardada)
+  const snapTeorica = useMemo(
+    () => (snapshot && snapPuntos
+      ? anclarTeoricaEnPrimerPunto(snapshot.programa?.pasos, snapshot.puntosTeoricos, snapPuntos)
+      : null),
+    [snapshot, snapPuntos]
+  )
   const puntosEf: PuntoCurva[] = modoSnapshot && snapPuntos ? snapPuntos : puntos
   const teoricoEf: PuntoCurva[] | undefined = modoSnapshot
-    ? (snapshot!.puntosTeoricos.length > 1 ? snapshot!.puntosTeoricos : undefined)
+    ? (snapTeorica && snapTeorica.length > 1 ? snapTeorica : undefined)
     : (hayTeorica ? puntosTeoricos! : undefined)
   const xAhoraEf: number | undefined = modoSnapshot ? snapshot!.xAhoraFinal : xAhora
   const hayTeoricoEf = teoricoEf && teoricoEf.length > 1
 
+  // Cero del eje: el arranque del proceso (origen crudo del equipo), no el origen de la teórica re-anclada
+  const tCeroEf = modoSnapshot ? snapshot?.puntosTeoricos[0]?.t : tCero
   const t0 = useMemo(() => {
-    if (hayTeoricoEf) return teoricoEf![0].t
+    if (hayTeoricoEf) return tCeroEf ?? teoricoEf![0].t
     return puntosEf.length > 0 ? puntosEf[0].t : Date.now()
-  }, [hayTeoricoEf, teoricoEf, puntosEf])
+  }, [hayTeoricoEf, tCeroEf, teoricoEf, puntosEf])
 
   const puntosEfFilt = useMemo(() => {
     return hayTeoricoEf ? puntosEf.filter(p => p.t >= t0) : puntosEf
@@ -430,7 +451,7 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
     }
     return ticksRedondos(yMin, yMax, 6)
   }, [vista, hayTeoricoEf, teoricoEf, yMin, yMax])
-  const xTicks = useMemo(() => ticksTiempo(tMin, tMax, 5), [tMin, tMax])
+  const xTicks = useMemo(() => ticksTiempo(tMin, tMax, 5, t0), [tMin, tMax, t0])
 
   const xp = (t: number) => PAD_LEFT + ((t - tMin) / (tMax - tMin)) * plotW
   const yp = (temp: number) => PAD_TOP + (1 - (temp - yMin) / (yMax - yMin)) * plotH
@@ -548,7 +569,7 @@ export function CurvaGrafico({ puntos, puntosTeoricos, xAhora, ultimoYMax, snaps
                   return (
                     <text key={`xl${i}`} x={x} y={PAD_TOP + plotH + 15}
                       fill="#888888" fontSize={8} textAnchor="middle" opacity={0.8}>
-                      {formatHoraRel(node.t - t0)}
+                      {formatHoraRelRedondeado(node.t - t0)}
                     </text>
                   )
                 })
