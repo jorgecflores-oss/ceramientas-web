@@ -43,9 +43,9 @@ export function ajustarTeoricaPorEtapas(
         // Llegó antes de lo programado: la rampa se corta ahí
         salida.push({ t: tFin, temp: temp + Math.sign(delta) * velAbs * (tFin - t) / 60000, intermedio: true })
       } else {
-        salida.push({ t: tProg, temp: objetivo })
-        // Llegó tarde: tramo plano en el objetivo hasta el cruce
-        if (tFin > tProg + 1000) salida.push({ t: tFin, temp: objetivo })
+        // Llegó tarde: la rampa recién llega al objetivo en el cruce (sin tramo plano, el programa
+        // no tiene meseta ahí). Sin cruce, o a horario, vale la hora programada.
+        salida.push({ t: tFin > tProg + 1000 ? tFin : tProg, temp: objetivo })
       }
 
       if (paso.tiempo > 0) {
