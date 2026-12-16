@@ -301,6 +301,8 @@ No hay detección por AP: iOS/WebKit bloquea pedidos a `http://192.168.4.1` desd
 
 - Fix (2026-12-16): tolerancia de etapa otra vez en 2 °C, igual que `toleranciaTemp` del firmware (`3fee2fb`). `TOLERANCIA_TEMP` 0 → 2 (curvaTeorica.ts) y el cruce de etapa de `calcularResumenEtapas` (exportarInforme.ts) la usa: subida `>= objetivo − 2`, bajada `<= objetivo + 2`. Build OK, sin probar en horno.
 
+- Fix (2026-12-16): el cruce de etapa de `alinearInicioPrograma` (exportarInforme.ts) usa `TOLERANCIA_TEMP`, igual que `calcularResumenEtapas`. Búsqueda de la etapa y margen de 15 °C sin cambios. Build OK, sin probar en horno.
+
 ## Notas arquitectura relevantes
 
 ### OTA (ConfigPage)

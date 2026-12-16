@@ -216,7 +216,9 @@ function alinearInicioPrograma(
   if (Math.abs(objetivo - T0) < 15) {
     // Casi en el objetivo: anclar en el cruce y arrancar desde el paso siguiente
     const sube = pasos[k].velocidad > 0
-    const cruce = historial.find(p => sube ? p.temp >= objetivo : p.temp <= objetivo)
+    const cruce = historial.find(p => sube
+      ? p.temp >= objetivo - TOLERANCIA_TEMP
+      : p.temp <= objetivo + TOLERANCIA_TEMP)
     const haySiguiente = pasos.slice(k + 1).some(pasoActivo)
     if (cruce && haySiguiente) return { pasoInicial: k + 1, anclaT: cruce.t, anclaTemp: objetivo }
   }
