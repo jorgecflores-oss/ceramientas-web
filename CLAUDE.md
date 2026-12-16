@@ -297,6 +297,8 @@ No hay detección por AP: iOS/WebKit bloquea pedidos a `http://192.168.4.1` desd
   - Build OK. Probado en Chrome headless con horno HTTP y broker MQTT simulados (tiempos de reintento, bajada parcial, decimación, otra horneada, Ejecutar, Ajustes, Reiniciar app, reconexión). Sin probar en horno.
   - Visto y no tocado: con MQTT mudo y HTTP respondiendo, el LED alterna Local (30 s) / Offline (30 s): el fallback HTTP de HornoPage cuenta desde `ultimoRespuestaAt`, que también actualiza HTTP (pide cada ~60 s) y `VENTANA_LOCAL` es 30 s.
 
+- Fix (2026-12-15): LED fijo en Local con MQTT caído y HTTP andando (cierra el "visto y no tocado" anterior). HornoPage, tick de fallback: si `ultimoVia` es `http` pide `/estado` cada 20 s; con `mqtt` sigue esperando 60 s de silencio. `VENTANA_LOCAL` sin cambios (30 s). Build OK. Probado en Chrome headless con horno y broker simulados: 3 min en Local sin pasar a Offline, temperatura actualizada cada ~20 s, vuelve a Online y deja de pedir por HTTP al volver MQTT. Sin probar en horno.
+
 ## Notas arquitectura relevantes
 
 ### OTA (ConfigPage)

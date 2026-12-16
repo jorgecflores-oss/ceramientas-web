@@ -309,10 +309,14 @@ export function HornoPage() {
       // Reconecta MQTT si no llega el estado del horno, aunque HTTP esté respondiendo (LED "Local")
       vigilarEstadoMQTT(hornoId)
       const now = Date.now()
-      const lastMqtt = useHornoStore.getState().ultimoRespuestaAt[hornoId] ?? 0
-      // Si nunca hubo MQTT en esta sesión, contar desde el mount
-      const ref = lastMqtt > 0 ? lastMqtt : mountTimeRef.current
-      if (now - ref > 60_000 && now - lastHttpFallbackRef.current > 20_000) {
+      const { ultimoVia: vias, ultimoRespuestaAt } = useHornoStore.getState()
+      const ultimaRespuesta = ultimoRespuestaAt[hornoId] ?? 0
+      // Si nunca hubo respuesta en esta sesión, contar desde el mount
+      const ref = ultimaRespuesta > 0 ? ultimaRespuesta : mountTimeRef.current
+      // Con MQTT se esperan 60 s de silencio. Si lo último llegó por HTTP se pide cada 20 s:
+      // la ventana "Local" dura 30 s y esperando 60 el LED alternaba Local/Offline.
+      const tocaPedir = vias[hornoId] === 'http' || now - ref > 60_000
+      if (tocaPedir && now - lastHttpFallbackRef.current >= 20_000) {
         lastHttpFallbackRef.current = now
         fetchEstadoFresco(hornoId)
       }
