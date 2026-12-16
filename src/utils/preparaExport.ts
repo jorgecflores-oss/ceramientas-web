@@ -2,7 +2,8 @@ import { useHornoStore, anclaGuardada, UNIX_MINIMO } from '../store/hornoStore'
 import type { Snapshot } from '../store/hornoStore'
 import { getEventosCompletos } from '../services/hornoService'
 import type { EventoFirmware, RespEventos } from '../services/hornoService'
-import { completarCurvaEquipo, TOPE_PAGINA_MS, TOPE_GLOBAL_MS } from './completarCurva'
+import { completarCurvaEquipo, persistirSnapshot, TOPE_PAGINA_MS, TOPE_GLOBAL_MS } from './completarCurva'
+import { esProcesoActivo } from '../types/horno'
 import type { EstadoCompletar } from './completarCurva'
 
 // Tope de la consulta de eventos (la curva tiene el suyo: por página y global, en completarCurva).
@@ -24,6 +25,8 @@ export interface ExtraExport {
   avisos: string[]
   // true = los datos pueden terminar antes que la horneada: ningun tramo se declara "no alcanzada"
   datosIncompletos: boolean
+  // true = no se pudo bajar la curva completa del controlador (para avisarlo en pantalla)
+  sinCompletar: boolean
   // null = /eventos no disponible (firmware viejo, sin respuesta o horneada distinta)
   eventos: EventoFirmware[] | null
   eventosInfo: { horaValida: boolean; horaFuente: string; logOk: boolean } | null
@@ -93,10 +96,18 @@ export async function prepararExportacion(hornoId: string, snapOriginal: Snapsho
   const completoOk = comp.estado === 'ok'
   // 'sin_novedad': lo guardado ya cubre todo lo que tiene el equipo, no es una falla
   const sinFalla = completoOk || comp.estado === 'sin_novedad'
-  const snapCompletado = comp.snap ?? snapOriginal
+  let snapCompletado = comp.snap ?? snapOriginal
+  const sinCompletar = !sinFalla || comp.parcial
+  // Bajada entera con el horno inactivo: queda confirmada como terminada
+  const est = useHornoStore.getState().estados[hornoId]
+  if (!sinCompletar && snapCompletado.terminada !== true && !esProcesoActivo(est?.estado ?? null) && !est?.corteLuz) {
+    snapCompletado = { ...snapCompletado, terminada: true, finalPerdido: false, puntosEquipo: comp.puntosEquipo }
+    persistirSnapshot(hornoId, snapCompletado)
+    useHornoStore.setState(st => ({ curvaFinal: { ...st.curvaFinal, [hornoId]: null } }))
+  }
   const snap: Snapshot = { ...snapCompletado, historialTemp: limpiarPuntos(snapCompletado.historialTemp) }
   const datos = snap.historialTemp
-  const datosIncompletos = (completoOk && comp.parcial) || (!sinFalla && snapCompletado.terminada !== true)
+  const datosIncompletos = (sinFalla && comp.parcial) || (!sinFalla && snapCompletado.terminada !== true)
 
   // 2. Eventos de la horneada (tope propio). No se piden si el controlador no respondio (offline) ni si
   // ya tiene otra horneada: sus eventos serian de esa otra.
@@ -135,7 +146,7 @@ export async function prepararExportacion(hornoId: string, snapOriginal: Snapsho
   if (completoOk && comp.agregados > 0) {
     avisos.push(`AVISO: ${comp.agregados} puntos completados desde el controlador.`)
   }
-  if (completoOk && comp.parcial) {
+  if (sinFalla && comp.parcial) {
     avisos.push(`AVISO: curva completada hasta el minuto ${comp.ultimoMinuto} del reloj de horneada (${comp.puntosBajados} de ${comp.puntosEquipo} puntos del controlador): la consulta se corto por tiempo. Los datos pueden terminar antes que la horneada.`)
   }
   if (datosIncompletos && datos.length > 0) {
@@ -185,6 +196,7 @@ export async function prepararExportacion(hornoId: string, snapOriginal: Snapsho
     extra: {
       avisos,
       datosIncompletos,
+      sinCompletar,
       eventos,
       eventosInfo: resp ? { horaValida: resp.hora_valida, horaFuente: resp.hora_fuente, logOk: resp.log_ok } : null,
       ancla,

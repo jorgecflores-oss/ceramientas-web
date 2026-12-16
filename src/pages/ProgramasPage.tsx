@@ -6,6 +6,7 @@ import { publicarComando } from '../services/mqttService'
 import { STORAGE_KEYS } from '../utils/constants'
 import { esProgramaActivo, esProcesoActivo } from '../types/horno'
 import { feedbackBoton } from '../utils/feedback'
+import { resguardarCurvaAnterior } from '../utils/completarCurva'
 import { useGuardaHorneada, MSG_HORNEADA_EN_CURSO, MSG_PROGRAMA_EN_MARCHA } from '../utils/guardaHorneada'
 import {
   CURVAS_CONO, conosDeCurva, conoDeTemperatura, tempDeCono, buscarCono, leerCurvaCono, guardarCurvaCono,
@@ -116,6 +117,21 @@ export function ProgramasPage() {
   const [cargando, setCargando] = useState(false)
   const [error, setError] = useState('')
   const [reintento, setReintento] = useState(0)
+  // true mientras se baja la curva de la horneada anterior antes de ejecutar o programar
+  const [resguardando, setResguardando] = useState(false)
+  const resguardandoRef = useRef(false)
+
+  async function resguardar(hornoId: string): Promise<boolean> {
+    if (resguardandoRef.current) return false
+    resguardandoRef.current = true
+    setResguardando(true)
+    try {
+      return await resguardarCurvaAnterior(hornoId, () => leer().estado)
+    } finally {
+      resguardandoRef.current = false
+      setResguardando(false)
+    }
+  }
 
   // Confirmación borrar
   const [confirmarBorrar, setConfirmarBorrar] = useState<number | null>(null)
@@ -205,6 +221,12 @@ export function ProgramasPage() {
     if (conexion === 'offline') {
       if (!confirm('Sin respuesta reciente del horno. Si hay una horneada en curso, el horno ignora el comando. ¿Enviar igual?')) return
     }
+    if (!(await resguardar(horno.hornoId))) return
+    // La bajada puede tardar: la horneada pudo arrancar desde el tablero mientras tanto
+    if (esProgramaActivo(leer().estado)) {
+      alert('Hay una horneada en curso. Para ejecutar otro programa, detené primero la horneada.')
+      return
+    }
     feedbackBoton()
     localStorage.setItem(STORAGE_KEYS.ULTIMO_PROG(horno.hornoId), String(idx))
     const ok = publicarComando(horno.hornoId, `ejecutar:${idx}`)
@@ -232,8 +254,13 @@ export function ProgramasPage() {
     return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate()
   }
 
-  function abrirProgramar(idx: number, nombre: string) {
+  async function abrirProgramar(idx: number, nombre: string) {
     if (!horno) return
+    if (esProcesoActivo(leer().estado)) {
+      alert(MSG_PROGRAMAR_OCUPADO)
+      return
+    }
+    if (!(await resguardar(horno.hornoId))) return
     if (esProcesoActivo(leer().estado)) {
       alert(MSG_PROGRAMAR_OCUPADO)
       return
@@ -518,6 +545,8 @@ export function ProgramasPage() {
           </p>
         )}
 
+        {resguardando && <p className="text-center text-xs text-neutral-400 mb-3">Bajando la curva de la horneada anterior…</p>}
+
         {cargando && <p className="text-center text-neutral-500 py-8">Cargando...</p>}
         {error && (
           <div className="text-center py-4">
@@ -603,7 +632,7 @@ export function ProgramasPage() {
                 <div className="flex gap-2">
                   <button
                     onClick={() => ejecutar(p.idx)}
-                    disabled={enCurso}
+                    disabled={enCurso || resguardando}
                     className="flex-1 py-2 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500 rounded-lg text-orange-500 font-semibold transition active:scale-95 duration-75 disabled:bg-neutral-800 disabled:border-neutral-700 disabled:text-neutral-500 disabled:cursor-not-allowed disabled:active:scale-100"
                   >
                     <span className={enCurso ? 'grayscale opacity-50' : undefined}>🔥</span> Ejecutar
@@ -611,7 +640,7 @@ export function ProgramasPage() {
                   {soporteProgramado && (
                     <button
                       onClick={() => abrirProgramar(p.idx, p.nombre)}
-                      disabled={enCurso}
+                      disabled={enCurso || resguardando}
                       className="flex-1 py-2 border border-neutral-700 hover:bg-neutral-800 rounded-lg text-neutral-300 font-semibold transition active:scale-95 duration-75 disabled:bg-neutral-800 disabled:text-neutral-500 disabled:cursor-not-allowed disabled:active:scale-100"
                     >
                       <span className={enCurso ? 'grayscale opacity-50' : undefined}>⏰</span> Programar

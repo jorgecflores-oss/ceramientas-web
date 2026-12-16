@@ -61,14 +61,21 @@ function leerMeta(hornoId: string): { epoch?: number; t0?: number } | null {
 export function verificarMismaHorneada(
   hornoId: string,
   snap: Snapshot | null,
-  eq: { epoch: number; t0?: number; primeraTemp: number | null },
+  eq: { epoch: number; t0?: number; id?: number | string; primeraTemp: number | null },
 ): Verificacion {
   const s = useHornoStore.getState()
   const meta = leerMeta(hornoId)
   const primerLocal = snap?.historialTemp[0] ?? (s.historialTemps[hornoId] ?? [])[0] ?? null
   if (!primerLocal) return { ok: true }
 
-  const epochLocal = s.curvaEpochMap[hornoId] ?? meta?.epoch ?? null
+  // Firmware que manda id de horneada: si lo tenemos de los dos lados, decide solo
+  const idLocal = snap?.idHorneada
+  if (idValido(eq.id) && idValido(idLocal)) {
+    return String(eq.id) === String(idLocal) ? { ok: true } : { ok: false, estado: 'otra_horneada' }
+  }
+
+  // El epoch del snapshot manda: sobrevive a "Reiniciar app" y describe esos datos
+  const epochLocal = snap?.epoch ?? s.curvaEpochMap[hornoId] ?? meta?.epoch ?? null
   if (eq.epoch > UNIX_MINIMO && epochLocal !== null && epochLocal > UNIX_MINIMO) {
     return epochLocal === eq.epoch ? { ok: true } : { ok: false, estado: 'otra_horneada' }
   }
@@ -77,6 +84,10 @@ export function verificarMismaHorneada(
   const t0Local = s.tIniciosMap[hornoId] ?? (typeof meta?.t0 === 'number' ? meta.t0 : null)
   if (t0Eq !== null && t0Local !== null) {
     return Math.abs(t0Eq - t0Local) <= TOLERANCIA_T0_MS ? { ok: true } : { ok: false, estado: 'otra_horneada' }
+  }
+  // Sin ancla guardada: un reloj de equipo que arrancó después del primer punto guardado es de otra horneada
+  if (t0Eq !== null && primerLocal.t > UNIX_MINIMO * 1000 && t0Eq > primerLocal.t + TOLERANCIA_T0_MS) {
+    return { ok: false, estado: 'otra_horneada' }
   }
 
   if (eq.primeraTemp !== null && Math.abs(eq.primeraTemp - primerLocal.temp) <= TOLERANCIA_PRIMER_PUNTO) {
@@ -96,11 +107,14 @@ export function persistirSnapshot(hornoId: string, snap: Snapshot) {
 
 interface OpcionesCompletar {
   cancelar?: { v: boolean }
-  // Marca el snapshot resultante como terminada (HornoPage al abrir con el horno inactivo)
-  terminada?: boolean
+  // Se consulta después de bajar y antes de tocar nada: true = no aplicar (arrancó otra horneada)
+  abortar?: () => boolean
   // Primera página ya pedida (sonda de HornoPage)
   primeraPagina?: CurvaFirmware
 }
+
+const idValido = (id: number | string | undefined): id is number | string =>
+  id !== undefined && id !== '' && id !== 0
 
 export const t0Valido = (t: number | undefined): t is number => t !== undefined && t > UNIX_MINIMO
 
@@ -144,6 +158,8 @@ export async function completarCurvaEquipo(
     return resultado('sin_respuesta', snap)
   }
   if (pag.pts.length === 0) return resultado('vacio', snap, { puntosEquipo: pag.total })
+  // El store escribe sobre la vista del horno activo: si cambió (o arrancó otra horneada) no se aplica
+  if (opciones.abortar?.() || useHornoStore.getState().hornoActivoId !== hornoId) return resultado('sin_respuesta', snap)
 
   const info: Partial<ResultadoCompletar> = {
     parcial: pag.parcial,
@@ -161,7 +177,7 @@ export async function completarCurvaEquipo(
   const fechaDesdeT0 = pag.epoch <= UNIX_MINIMO && t0Valido(t0Equipo)
   info.fechaDesdeT0 = fechaDesdeT0
 
-  const verif = verificarMismaHorneada(hornoId, snap, { epoch: pag.epoch, t0: t0Equipo, primeraTemp: pag.pts[0].t })
+  const verif = verificarMismaHorneada(hornoId, snap, { epoch: pag.epoch, t0: t0Equipo, id: pag.id, primeraTemp: pag.pts[0].t })
   if (!verif.ok) return resultado(verif.estado, snap, info)
 
   const store = useHornoStore.getState()
@@ -185,7 +201,9 @@ export async function completarCurvaEquipo(
   const ultimoLocalT = Math.max(...ultimosLocales)
   const hayLocal = ultimoLocalT > -Infinity
   const fIgual = pag.f === (store.curvaFactorMap[hornoId] ?? 1)
-  if (hayLocal && fIgual && ultimoEquipoT <= ultimoLocalT + 60000) {
+  // Con factor distinto se acepta el reemplazo solo si la bajada es entera y no trae menos puntos
+  const puntosLocales = Math.max(snap?.historialTemp.length ?? 0, histAntes.length)
+  if (hayLocal && ultimoEquipoT <= ultimoLocalT + 60000 && (fIgual || pag.parcial || pag.pts.length < puntosLocales)) {
     // Lo guardado ya cubre al equipo; si la fecha salió de t0, el snapshot lo recuerda para el informe
     if (fechaDesdeT0 && snap && !snap.fechaDesdeT0) {
       const marcada: Snapshot = { ...snap, fechaDesdeT0: true }
@@ -216,14 +234,14 @@ export async function completarCurvaEquipo(
   const base: Snapshot = snap ?? {
     modo: 'directa', programa: null, puntosTeoricos: [], historialTemp: [], tInicio, xAhoraFinal: 0,
   }
-  const terminada = opciones.terminada ?? base.terminada
   const nuevo: Snapshot = {
     ...base,
     historialTemp: hist,
     puntosTeoricos: delta !== 0 ? base.puntosTeoricos.map(p => ({ ...p, t: p.t + delta })) : base.puntosTeoricos,
     tInicio,
     xAhoraFinal: (ultimoT - tInicio) / 60000,
-    ...(terminada !== undefined ? { terminada } : {}),
+    epoch: pag.epoch,
+    ...(idValido(pag.id) ? { idHorneada: pag.id } : {}),
     // tInicio = primer punto de la curva, que con m = 0 es exactamente t0 × 1000 cuando la fecha sale de t0
     ...(fechaDesdeT0 ? { fechaDesdeT0: true } : {}),
     // Total del equipo que ya se bajó completo: evita volver a bajar lo mismo en cada apertura
@@ -234,61 +252,133 @@ export async function completarCurvaEquipo(
   return resultado('ok', nuevo, { ...info, agregados: Math.max(0, hist.length - puntosPrevios.length) })
 }
 
-// Al abrir HornoPage con el horno inactivo: si lo guardado está incompleto (snapshot sin confirmar
-// el final, o con menos puntos que el equipo, o sin nada), completa desde el controlador en segundo
-// plano. Sin tope global de 5 s: 40 s en total y 8 s por página. `onEstado(true/false)` marca
-// el período en que se está bajando (para el texto "Completando curva…").
-export async function completarCurvaAlAbrir(hornoId: string, onEstado?: (bajando: boolean) => void): Promise<void> {
-  const inicial = useHornoStore.getState()
-  const snapAntes = inicial.snapshots[hornoId] ?? null
-  const sinNada = snapAntes === null && (inicial.historialTemps[hornoId]?.length ?? 0) === 0
-  let bajando = false
-  let snapshotFinal = false
-  let reconstruir = false
-  try {
-    // Sonda: una página para saber el total, el epoch y si es la misma horneada
-    let sonda: CurvaFirmware
-    try {
-      sonda = await getCurva(hornoId, 0, TOPE_PAGINA_MS)
-    } catch {
-      return // sin respuesta: se queda con lo local
-    }
-    if (!Array.isArray(sonda.pts) || sonda.pts.length === 0) return
-    const verif = verificarMismaHorneada(hornoId, snapAntes, { epoch: sonda.epoch, t0: sonda.t0, primeraTemp: sonda.pts[0].t })
-    if (!verif.ok) {
-      console.warn('[CURVA_COMPLETAR] no se completa:', verif.estado)
-      return
-    }
-    const incompleto = snapAntes === null
-      || snapAntes.terminada !== true
-      || sonda.total > (snapAntes.puntosEquipo ?? snapAntes.historialTemp.length)
-    if (!incompleto) {
-      // Lo guardado ya estaba completo: igual puede faltar la teórica (snapshot 'directa' sin programa)
-      reconstruir = true
-      return
-    }
+// completa: lo guardado cubre todo lo que tiene el controlador (o no había nada que bajar)
+// falta: no se pudo bajar (o se bajó a medias): reintentar
+// perdida: el controlador ya no tiene la curva de esta horneada: reintentar no sirve
+// en_curso: hay un proceso andando, no hay final que bajar
+export type ResultadoFinal = 'completa' | 'falta' | 'perdida' | 'en_curso'
 
-    bajando = true
-    onEstado?.(true)
-    const res = await completarCurvaEquipo(hornoId, snapAntes, { terminada: true, primeraPagina: sonda })
-    console.log('[CURVA_COMPLETAR]', res.estado, 'bajados', res.puntosBajados, 'de', res.puntosEquipo, res.parcial ? '(parcial)' : '')
-    if (sinNada && res.snap) {
-      // Sin snapshot previo: el clear nullea ancla/teórica residuales y arma un snapshot del historial;
-      // después queda el completo.
-      useHornoStore.getState().clearCurvaTeorica()
-      persistirSnapshot(hornoId, res.snap)
-      snapshotFinal = true
-    } else if (res.estado === 'sin_novedad' && snapAntes && snapAntes.terminada !== true) {
-      // Lo guardado ya cubre al equipo y el estado actual es inactivo: confirma el final
-      persistirSnapshot(hornoId, { ...snapAntes, terminada: true, puntosEquipo: sonda.total })
-    }
-    reconstruir = res.estado === 'ok' || res.estado === 'sin_novedad'
-  } finally {
-    if (bajando) onEstado?.(false)
-    // Sin snapshot previo y sin poder completar: igual limpia ancla/teórica residuales (como antes)
-    if (sinNada && !snapshotFinal) useHornoStore.getState().clearCurvaTeorica()
-    if (reconstruir) await reconstruirTeoricaPorNombre(hornoId)
+const finalesEnVuelo = new Map<string, Promise<ResultadoFinal>>()
+
+function marcarCurvaFinal(hornoId: string, valor: 'bajando' | 'falta' | null) {
+  useHornoStore.setState(s => ({ curvaFinal: { ...s.curvaFinal, [hornoId]: valor } }))
+}
+
+// true = este dispositivo sabe de una horneada cuya curva no se confirmó completa. No pide nada al equipo.
+export function curvaPendiente(hornoId: string): boolean {
+  const s = useHornoStore.getState()
+  const snap = s.snapshots[hornoId] ?? null
+  if (snap) return snap.terminada !== true && snap.finalPerdido !== true && snap.historialTemp.length > 0
+  return (s.historialTemps[hornoId]?.length ?? 0) > 0
+}
+
+// Baja la curva del controlador hasta `total` y recién entonces marca el snapshot como terminada.
+// Lo usan el fin de horneada, la apertura con el horno inactivo, el reintento y las acciones que
+// pisan la curva del equipo (ejecutar, programar, actualizar firmware). Una sola bajada por horno a la vez.
+// `estadoVivo`: fuera de HornoPage el estado del store está congelado, quien llama pasa el suyo.
+export function asegurarCurvaFinal(
+  hornoId: string,
+  estadoVivo?: () => string | null | undefined,
+): Promise<ResultadoFinal> {
+  const previa = finalesEnVuelo.get(hornoId)
+  if (previa) return previa
+  const p = bajarCurvaFinal(hornoId, estadoVivo)
+    .catch((e): ResultadoFinal => {
+      console.error('[CURVA_FINAL]', e)
+      return 'falta'
+    })
+    .then(r => {
+      marcarCurvaFinal(hornoId, r === 'falta' ? 'falta' : null)
+      return r
+    })
+    .finally(() => { finalesEnVuelo.delete(hornoId) })
+  finalesEnVuelo.set(hornoId, p)
+  return p
+}
+
+async function bajarCurvaFinal(
+  hornoId: string,
+  estadoVivo?: () => string | null | undefined,
+): Promise<ResultadoFinal> {
+  // Cede un tick: el registro en finalesEnVuelo tiene que existir antes de tocar el store
+  await Promise.resolve()
+  const ocupado = () => {
+    if (estadoVivo) return esProcesoActivo(estadoVivo())
+    const est = useHornoStore.getState().estados[hornoId]
+    return esProcesoActivo(est?.estado ?? null) || !!est?.corteLuz
   }
+  if (ocupado()) return 'en_curso'
+  const inicial = useHornoStore.getState()
+  if (inicial.hornoActivoId !== hornoId) return 'falta'
+  const sinNada = !inicial.snapshots[hornoId] && (inicial.historialTemps[hornoId]?.length ?? 0) === 0
+  // Historial local sin snapshot: se materializa primero, así conserva programa y teórica
+  if (!inicial.snapshots[hornoId] && !sinNada) {
+    inicial.clearCurvaTeorica()
+    inicial.flushHistorial()
+  }
+  const snapAntes = useHornoStore.getState().snapshots[hornoId] ?? null
+  marcarCurvaFinal(hornoId, 'bajando')
+
+  const perdida = (): ResultadoFinal => {
+    const actual = useHornoStore.getState().snapshots[hornoId] ?? null
+    if (actual && actual.terminada !== true) persistirSnapshot(hornoId, { ...actual, finalPerdido: true })
+    return 'perdida'
+  }
+
+  // Sonda: una página para saber total, epoch y si es la misma horneada
+  let sonda: CurvaFirmware
+  try {
+    sonda = await getCurva(hornoId, 0, TOPE_PAGINA_MS)
+  } catch {
+    return 'falta'
+  }
+  if (ocupado()) return 'en_curso'
+  if (sonda.pts.length === 0) return sonda.total > 0 ? 'falta' : perdida()
+  // Firmware que informa `fin`: en false, la horneada todavía no cerró
+  if (sonda.fin !== undefined && !sonda.fin) return 'falta'
+  const verif = verificarMismaHorneada(hornoId, snapAntes, { epoch: sonda.epoch, t0: sonda.t0, id: sonda.id, primeraTemp: sonda.pts[0].t })
+  if (!verif.ok) {
+    console.warn('[CURVA_FINAL] no se completa:', verif.estado)
+    return perdida()
+  }
+
+  const yaCompleta = snapAntes !== null && snapAntes.terminada === true
+    && sonda.total <= (snapAntes.puntosEquipo ?? snapAntes.historialTemp.length)
+  if (!yaCompleta) {
+    const res = await completarCurvaEquipo(hornoId, snapAntes, { primeraPagina: sonda, abortar: ocupado })
+    console.log('[CURVA_FINAL]', res.estado, 'bajados', res.puntosBajados, 'de', res.puntosEquipo, res.parcial ? '(parcial)' : '')
+    if (ocupado()) return 'en_curso'
+    if (res.estado === 'otra_horneada' || res.estado === 'no_verificable') return perdida()
+    if (res.estado !== 'ok' && res.estado !== 'sin_novedad') return 'falta'
+    // Sin snapshot previo: el clear nullea ancla y teórica residuales; después queda el completo
+    if (sinNada) useHornoStore.getState().clearCurvaTeorica()
+    const final = res.snap
+    if (!final) return 'falta'
+    if (res.parcial) {
+      // Lo bajado queda guardado, pero sin darla por terminada
+      persistirSnapshot(hornoId, { ...final, terminada: false })
+      return 'falta'
+    }
+    persistirSnapshot(hornoId, {
+      ...final, terminada: true, finalPerdido: false, puntosEquipo: res.puntosEquipo, epoch: sonda.epoch,
+    })
+  }
+  // Con la curva completa puede faltar la teórica (snapshot 'directa' sin programa)
+  void reconstruirTeoricaPorNombre(hornoId)
+  return 'completa'
+}
+
+// Para llamar antes de una acción que pisa la curva del controlador (ejecutar, programar, arrancar,
+// actualizar firmware). true = seguir. Si hay una curva sin completar intenta bajarla y, si no puede, pregunta.
+export async function resguardarCurvaAnterior(
+  hornoId: string,
+  estadoVivo?: () => string | null | undefined,
+): Promise<boolean> {
+  if (!curvaPendiente(hornoId)) return true
+  if (estadoVivo && esProcesoActivo(estadoVivo())) return true
+  const r = await asegurarCurvaFinal(hornoId, estadoVivo)
+  if (r !== 'falta') return true
+  return confirm('Se pierden datos de horneada anterior. ¿Seguir?')
 }
 
 // Horneadas para las que ya se intentó reconstruir la teórica en esta sesión de la app (vale también si falló)

@@ -3,8 +3,10 @@ import type { Paso, PuntoCurva } from '../types/horno'
 const pasoActivo = (p: Paso): boolean =>
   p.velocidad !== 0 || p.temperatura !== 0 || p.tiempo !== 0
 
-// Misma tolerancia que toleranciaTemp del firmware
-export const TOLERANCIA_TEMP = 2
+// Margen con el que una etapa se da por cumplida. El firmware nuevo cumple a temperatura exacta
+// (decisión 2026-12-15). El firmware viejo usa objetivo − 2 °C: diferencia aceptada, solo se nota en
+// un arranque en caliente a menos de 2 °C del objetivo de una etapa.
+export const TOLERANCIA_TEMP = 0
 // Temperatura de partida supuesta para dibujar el tramo previo a un arranque en caliente
 const TEMP_BASE = 20
 

@@ -7,6 +7,7 @@ import { publicarComando } from '../services/mqttService'
 import { AP_IP } from '../utils/constants'
 import { feedbackBoton } from '../utils/feedback'
 import { useGuardaHorneada } from '../utils/guardaHorneada'
+import { resguardarCurvaAnterior } from '../utils/completarCurva'
 import { esProcesoActivo } from '../types/horno'
 import type { ConfigHorno, LimitesConfig } from '../types/horno'
 
@@ -134,7 +135,27 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   const quitarHorno = useHornoStore(s => s.quitarHorno)
   const setHorno = useHornoStore(s => s.setHorno)
   const setProgramas = useHornoStore(s => s.setProgramas)
-  const { enCurso, enProceso, puedeEscribir } = useGuardaHorneada(horno?.hornoId)
+  const { enCurso, enProceso, puedeEscribir, leer } = useGuardaHorneada(horno?.hornoId)
+  const [resguardando, setResguardando] = useState(false)
+  const [errorCfg, setErrorCfg] = useState(false)
+  const [cargandoCfg, setCargandoCfg] = useState(false)
+  const [reintentoCfg, setReintentoCfg] = useState(0)
+
+  // Antes de instalar firmware (reinicia el equipo y borra su curva). false = no instalar.
+  async function resguardarAntesDeFirmware(hornoId: string): Promise<boolean> {
+    setResguardando(true)
+    try {
+      if (!(await resguardarCurvaAnterior(hornoId, () => leer().estado))) return false
+    } finally {
+      setResguardando(false)
+    }
+    // La bajada puede tardar: la horneada pudo arrancar mientras tanto
+    if (esProcesoActivo(leer().estado)) {
+      alert(MSG_FIRMWARE_EN_CURSO)
+      return false
+    }
+    return true
+  }
 
   const [potencia, setPotencia] = useState('')
   const [factura, setFactura] = useState('')
@@ -167,20 +188,27 @@ export function ConfigPage({ onAgregarHorno }: Props) {
 
   useEffect(() => {
     setSonidoAvisos(null)
+    setErrorCfg(false)
     if (!horno?.hornoId) return
-    let vigente = true  // una respuesta tardía del horno anterior no debe mostrar el interruptor
+    let vigente = true  // una respuesta tardía del horno anterior no debe pisar la pantalla
+    setCargandoCfg(true)
     getConfig(horno.hornoId)
       .then(cfg => {
-        if (vigente) setSonidoAvisos(cfg.sonidoAvisos ?? null)
+        if (!vigente) return
+        setSonidoAvisos(cfg.sonidoAvisos ?? null)
         setPotencia(String(cfg.potencia ?? 6000))
         setFactura(String(cfg.factura ?? 71000))
         setConsumo(String(cfg.consumo ?? 520))
         setLimites(cfg.limites ?? LIMITES_LEGACY)
         setVersionFw(cfg.versionFirmware ?? null)
       })
-      .catch(e => console.error('[getConfig]', e))
+      .catch(e => {
+        console.error('[getConfig]', e)
+        if (vigente) setErrorCfg(true)
+      })
+      .finally(() => { if (vigente) setCargandoCfg(false) })
     return () => { vigente = false }
-  }, [horno?.hornoId])
+  }, [horno?.hornoId, reintentoCfg])
 
   useEffect(() => {
     return () => {
@@ -365,7 +393,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   }
 
   async function reiniciarApp() {
-    if (!confirm('¿Reiniciar la app?\n\nSe borran el caché y el Service Worker. Tus hornos se restauran automáticamente.')) return
+    if (!confirm('¿Reiniciar la app?\n\nSe borran el caché, los datos temporales y el Service Worker. Se conservan tus hornos, la curva guardada de cada uno, las fechas estimadas del historial y las entradas que borraste.')) return
     setReiniciando(true)
     try {
       const listaRaw = localStorage.getItem('@ceramientas_hornos_lista')
@@ -376,7 +404,29 @@ export function ConfigPage({ onAgregarHorno }: Props) {
         if (p) passwords[h.hornoId] = p
       }
       sessionStorage.setItem('@ceramientas_restore', JSON.stringify({ hornos, passwords }))
+      // Lo que no se puede volver a bajar del horno sobrevive al clear (de todos los hornos)
+      const prefijoSnapshot = STORAGE_KEYS.SNAPSHOT('')
+      const prefijos = [prefijoSnapshot, STORAGE_KEYS.HISTORIAL_FECHAS(''), STORAGE_KEYS.HISTORIAL_BORRADOS('')]
+      const conservar: [string, string][] = []
+      for (let i = 0; i < localStorage.length; i++) {
+        const clave = localStorage.key(i)
+        if (!clave || !prefijos.some(p => clave.startsWith(p))) continue
+        let valor = localStorage.getItem(clave)
+        if (valor === null) continue
+        // Snapshot guardado por una versión anterior: se le anota el epoch de su horneada antes de
+        // borrar CURVA_META, o después no habría con qué distinguirla de otra
+        if (clave.startsWith(prefijoSnapshot)) {
+          try {
+            const snap = JSON.parse(valor) as { epoch?: number }
+            const metaRaw = localStorage.getItem(STORAGE_KEYS.CURVA_META(clave.slice(prefijoSnapshot.length)))
+            const epoch = metaRaw ? (JSON.parse(metaRaw) as { epoch?: number }).epoch : undefined
+            if (snap.epoch === undefined && typeof epoch === 'number') valor = JSON.stringify({ ...snap, epoch })
+          } catch { /* ilegible: se conserva tal cual */ }
+        }
+        conservar.push([clave, valor])
+      }
       localStorage.clear()
+      for (const [clave, valor] of conservar) localStorage.setItem(clave, valor)
       try {
         if ('caches' in window) {
           const keys = await caches.keys()
@@ -425,6 +475,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   async function instalarUrlDirecta() {
     if (!horno?.hornoId || !urlRescate.trim()) return
     if (!puedeEscribir(PREGUNTA_FIRMWARE_OFFLINE, MSG_FIRMWARE_EN_CURSO, esProcesoActivo)) return
+    if (!(await resguardarAntesDeFirmware(horno.hornoId))) return
     feedbackBoton()
     setEnviandoUrlRescate(true)
     try {
@@ -442,6 +493,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
   async function iniciarOTA() {
     if (!horno?.hornoId) return
     if (!puedeEscribir(PREGUNTA_FIRMWARE_OFFLINE, MSG_FIRMWARE_EN_CURSO, esProcesoActivo)) return
+    if (!(await resguardarAntesDeFirmware(horno.hornoId))) return
     feedbackBoton()
     if (otaIntervalRef.current) clearInterval(otaIntervalRef.current)
     setOtaProgress(0)
@@ -584,6 +636,19 @@ export function ConfigPage({ onAgregarHorno }: Props) {
           <div className="bg-neutral-900 rounded-2xl border border-neutral-800 p-5">
             <p className="text-xs text-neutral-500 uppercase tracking-widest mb-4">Configuración del controlador</p>
 
+            {(errorCfg || (cargandoCfg && reintentoCfg > 0)) && (
+              <div className="bg-red-900/30 border border-red-800 rounded-lg p-3 mb-4 flex items-center justify-between gap-3">
+                <p className="text-sm text-red-400">{cargandoCfg ? 'Leyendo configuración…' : 'No se pudo leer configuración'}</p>
+                <button
+                  onClick={() => { feedbackBoton(); setReintentoCfg(n => n + 1) }}
+                  disabled={cargandoCfg}
+                  className="shrink-0 text-xs text-red-400 border border-red-800 rounded px-2 py-1 hover:bg-red-900/50 disabled:opacity-50 transition active:scale-95 duration-75"
+                >
+                  Reintentar
+                </button>
+              </div>
+            )}
+
             <div className="space-y-4">
               <div className="flex items-center justify-between border-b border-neutral-800 pb-4">
                 <label className="text-xs text-neutral-400 uppercase tracking-wider">Potencia</label>
@@ -717,14 +782,15 @@ export function ConfigPage({ onAgregarHorno }: Props) {
 
               <button
                 onClick={iniciarOTA}
-                disabled={otaStep !== null || enProceso}
-                className={`w-full flex items-center gap-4 py-3 border-neutral-800 transition ${otaStep !== null || enProceso ? 'opacity-50 cursor-not-allowed' : 'hover:bg-neutral-800 rounded-xl'} ${showUrlRescate ? '' : 'border-b'}`}
+                disabled={otaStep !== null || enProceso || resguardando}
+                className={`w-full flex items-center gap-4 py-3 border-neutral-800 transition ${otaStep !== null || enProceso || resguardando ? 'opacity-50 cursor-not-allowed' : 'hover:bg-neutral-800 rounded-xl'} ${showUrlRescate ? '' : 'border-b'}`}
               >
                 <span className="text-2xl">⬆️</span>
                 <div className="flex-1 text-left">
                   <p className="text-white text-sm font-semibold">Actualizar firmware</p>
                   <p className="text-xs text-neutral-500 mt-0.5">
                     {enProceso ? 'No disponible con una horneada en curso'
+                      : resguardando ? 'Bajando la curva de la horneada anterior…'
                       : versionFw ? `v${versionFw} instalada` : 'Instalar nueva versión OTA'}
                   </p>
                 </div>
@@ -756,7 +822,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
                     {enProceso && <p className="text-sm text-amber-400">{MSG_FIRMWARE_EN_CURSO}</p>}
                     <button
                       onClick={instalarUrlDirecta}
-                      disabled={enviandoUrlRescate || enProceso || !urlRescate.trim()}
+                      disabled={enviandoUrlRescate || enProceso || resguardando || !urlRescate.trim()}
                       className="bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white text-sm font-semibold py-2 rounded-xl transition"
                     >
                       {enviandoUrlRescate ? 'Enviando...' : 'Instalar'}
@@ -813,7 +879,7 @@ export function ConfigPage({ onAgregarHorno }: Props) {
                 <span className="text-2xl">🔄</span>
                 <div className="flex-1 text-left">
                   <p className="text-red-400 text-sm font-semibold">Reiniciar app</p>
-                  <p className="text-xs text-neutral-500 mt-0.5">Borra el caché y recarga. Los hornos se restauran.</p>
+                  <p className="text-xs text-neutral-500 mt-0.5">Borra el caché y recarga. Se conservan hornos y curvas.</p>
                 </div>
               </button>
             </div>

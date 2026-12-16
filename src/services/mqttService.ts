@@ -11,6 +11,12 @@ type Pendiente = {
 const pendientes = new Map<string, Pendiente>()
 const _tsEstado = new Map<string, number>()
 
+// Vigilancia del estado por topic (ver vigilarEstadoMQTT): cuándo toca reconectar y cuántas veces se hizo sin éxito
+const SILENCIO_ESTADO_MS = 60_000
+const ESPERAS_RECONEXION_MS = [60_000, 120_000, 240_000, 300_000]
+const MARGEN_PENDIENTES_MS = 30_000
+const _vigilancia = new Map<string, { intentos: number; proximo: number }>()
+
 let client: MqttClient | null = null
 let conectado = false
 let _lastMessageTs = 0  // timestamp del último mensaje recibido (cualquier topic)
@@ -23,7 +29,7 @@ let descubrimientoHandler: ((topic: string, payloadTxt: string) => void) | null 
 
 export function iniciarMQTT() {
   if (client) return
-  client = mqtt.connect(MQTT_BROKER, {
+  const c = client = mqtt.connect(MQTT_BROKER, {
     username: MQTT_USER,
     password: MQTT_PASS,
     keepalive: 30,
@@ -32,7 +38,10 @@ export function iniciarMQTT() {
     clean: true,
   })
 
+  // Los eventos de un cliente ya reemplazado se ignoran: su 'close' puede llegar tarde y
+  // dejaría `conectado` en false con el cliente nuevo funcionando.
   client.on('connect', () => {
+    if (client !== c) return
     conectado = true
     console.log('[MQTT] conectado')
     subsEstado.forEach((_, topic) => client?.subscribe(topic))
@@ -48,6 +57,7 @@ export function iniciarMQTT() {
   })
 
   client.on('close', () => {
+    if (client !== c) return
     conectado = false
     console.log('[MQTT] cerrado')
   })
@@ -57,6 +67,7 @@ export function iniciarMQTT() {
   })
 
   client.on('message', (topic, payload) => {
+    if (client !== c) return
     _lastMessageTs = Date.now()
     if (descubrimientoHandler) descubrimientoHandler(topic, payload.toString())
     if (topic.endsWith('/res')) {
@@ -98,6 +109,7 @@ export function iniciarMQTT() {
       const now = Date.now()
       const delta = _tsEstado.has(topic) ? now - _tsEstado.get(topic)! : 0
       _tsEstado.set(topic, now)
+      _vigilancia.set(topic, { intentos: 0, proximo: now + SILENCIO_ESTADO_MS })
       console.log(`[ESTADO] delta=${delta}ms`)
       try { cbEstado(mapearEstado(JSON.parse(payload.toString()))) }
       catch (e) { console.error('[MQTT] parse estado error', e) }
@@ -119,6 +131,8 @@ export function iniciarMQTT() {
 export function suscribirEstado(hornoId: string, cb: (data: EstadoMQTT) => void) {
   const topic = `ceramientas/${hornoId}/estado`
   subsEstado.set(topic, cb)
+  // Los 60 s cuentan desde que hay alguien escuchando; se conserva la espera creciente acumulada
+  _vigilancia.set(topic, { intentos: _vigilancia.get(topic)?.intentos ?? 0, proximo: Date.now() + SILENCIO_ESTADO_MS })
   if (client && conectado) client.subscribe(topic)
   return () => {
     subsEstado.delete(topic)
@@ -168,9 +182,29 @@ export function estaConectado() {
 }
 
 export function detenerMQTT() {
-  client?.end()
+  // Forzado: con el socket congelado, un cierre ordenado puede no completarse nunca
+  client?.end(true)
   client = null
   conectado = false
+}
+
+// Llamar periódicamente con el horno activo. Si no llega su /estado por MQTT en 60 s, reconecta
+// aunque HTTP responda y aunque el cliente se crea conectado (WebSocket congelado). Mientras siga
+// sin llegar, espera cada vez más (1, 2, 4, 5 min): puede ser el horno el que no tiene internet.
+export function vigilarEstadoMQTT(hornoId: string) {
+  const topic = `ceramientas/${hornoId}/estado`
+  const v = _vigilancia.get(topic)
+  if (!client || !v || !subsEstado.has(topic) || descubrimientoHandler) return
+  if (document.hidden || navigator.onLine === false) return
+  const now = Date.now()
+  if (now < v.proximo) return
+  // Con un pedido en vuelo se espera un poco: reconectar le haría perder la respuesta
+  if (pendientes.size > 0 && now - v.proximo < MARGEN_PENDIENTES_MS) return
+  const espera = ESPERAS_RECONEXION_MS[Math.min(v.intentos, ESPERAS_RECONEXION_MS.length - 1)]
+  _vigilancia.set(topic, { intentos: v.intentos + 1, proximo: now + espera })
+  console.warn(`[MQTT] sin estado de ${hornoId}, reconectando (intento ${v.intentos + 1})`)
+  detenerMQTT()
+  iniciarMQTT()
 }
 
 // Descubre hornos publicando en el broker. Dos fuentes:

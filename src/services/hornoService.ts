@@ -62,14 +62,22 @@ export async function deleteHistorial(hornoId: string) {
 }
 
 export async function getCurva(hornoId: string, desde: number = 0, mqttTimeoutMs?: number) {
-  return (await hornoRequest(hornoId, `curva?desde=${desde}`, 'GET', undefined, mqttTimeoutMs)).data as {
+  const data = (await hornoRequest(hornoId, `curva?desde=${desde}`, 'GET', undefined, mqttTimeoutMs)).data as {
     epoch: number
     t0?: number
     total: number
     f?: number
     desde: number
     pts: { m: number; t: number }[]
+    // Firmware futuro: identificador de la horneada y si ya terminó. Ausentes = lógica anterior.
+    id?: number | string
+    fin?: boolean | number
+  } | null
+  // Con poca memoria el equipo puede responder 200 con `data` vacío o incompleto: es un error, se reintenta
+  if (!data || !Array.isArray(data.pts) || typeof data.total !== 'number' || typeof data.desde !== 'number') {
+    throw new Error('Respuesta /curva inválida')
   }
+  return data
 }
 
 export type CurvaFirmware = Awaited<ReturnType<typeof getCurva>>
@@ -92,6 +100,8 @@ export interface CurvaPaginada {
   f: number
   desde: number
   pts: { m: number; t: number }[]
+  id?: number | string
+  fin?: boolean | number
   // true = se cortó (tope, cancelación o error) antes de cubrir `total`: pts es el tramo inicial bajado
   parcial: boolean
 }
@@ -109,6 +119,8 @@ export async function paginarCurvaCompleta(
   let desde = 0
   let epoch = 0
   let t0: number | undefined
+  let id: number | string | undefined
+  let fin: boolean | number | undefined
   let total = 0
   let fPrimera = 1  // curvaFactor de la primera página: si el firmware decima mientras se pagina, el próximo poll lo nota
   let pts: { m: number; t: number }[] = []
@@ -147,12 +159,16 @@ export async function paginarCurvaCompleta(
     if (i === 0) fPrimera = curva.f ?? 1
     epoch = curva.epoch
     t0 = curva.t0
+    id = curva.id
+    fin = curva.fin
     total = curva.total
     pts = pts.concat(curva.pts)
     desde = curva.desde + curva.pts.length
     if (curva.pts.length === 0 || desde >= total) break
   }
-  return { epoch, t0, total, f: fPrimera, desde, pts, parcial }
+  // Página vacía antes de tiempo o tope de páginas: tampoco se cubrió el total
+  if (desde < total) parcial = true
+  return { epoch, t0, id, fin, total, f: fPrimera, desde, pts, parcial }
 }
 
 // Registro persistente de eventos del controlador (firmware con GET /eventos). Un evento por
@@ -351,6 +367,9 @@ async function resolverIP(hornoId: string): Promise<string | null> {
   return getCachedIP(hornoId)
 }
 
+// El equipo respondió 200 con un cuerpo ilegible: no es un problema de red
+class RespuestaInvalidaError extends Error {}
+
 class FirmwareError extends Error {
   status: number
   constructor(message: string, status: number) {
@@ -409,8 +428,10 @@ async function hornoRequestInterno(
       let data: unknown
       try {
         data = await resp.json()
-      } catch {
+      } catch (e) {
         if (!resp.ok) throw new FirmwareError(`HTTP ${resp.status}`, resp.status)
+        // /curva ilegible: repetir el mismo pedido por MQTT solo le duplica la carga al equipo
+        if (e instanceof SyntaxError && path.startsWith('curva')) throw new RespuestaInvalidaError('Respuesta /curva inválida')
         throw new Error(`HTTP 200 con JSON inválido en /${path}`)
       }
       if (!resp.ok) {
@@ -421,7 +442,7 @@ async function hornoRequestInterno(
       _httpFailedTs.delete(hornoId)
       return { status: resp.status, data, via: 'http' }
     } catch (e) {
-      if (e instanceof FirmwareError) throw e
+      if (e instanceof FirmwareError || e instanceof RespuestaInvalidaError) throw e
       // Error de red/timeout: marcar cooldown y caer a MQTT
       _httpFailedTs.set(hornoId, Date.now())
     }

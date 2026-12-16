@@ -52,9 +52,14 @@ export interface Snapshot {
   historialTemp: { t: number; temp: number }[]
   tInicio: number
   xAhoraFinal: number
-  // true = el snapshot se armó con el estado del horno ya en un estado terminal (la app vio el
-  // final de la horneada). Ausente/false = no confirmada: la exportación avisa si faltan datos.
+  // true = la horneada terminó Y la curva se bajó completa del controlador (o lo guardado ya la cubría).
+  // Ausente/false = pueden faltar datos finales: se reintenta la bajada y la exportación avisa.
   terminada?: boolean
+  // true = el controlador ya no tiene la curva de esta horneada: no hay nada que reintentar
+  finalPerdido?: boolean
+  // Identidad de la horneada: epoch de /curva y, con firmware que lo mande, su id
+  epoch?: number
+  idHorneada?: number | string
   // Total de puntos que tenía la curva del controlador cuando se completó desde él (bajada completa).
   // Evita volver a bajar la misma curva en cada apertura cuando lo guardado quedó con menos puntos (downsample).
   puntosEquipo?: number
@@ -85,6 +90,8 @@ interface HornoState {
   curvaFactorMap: Record<string, number>
   tempIniciosMap: Record<string, number | null>
   mqttConectado: boolean
+  // Bajada de los datos finales de la curva, por hornoId. NO se persiste.
+  curvaFinal: Record<string, 'bajando' | 'falta' | null>
   continuarEpoch: Record<string, boolean>
   ultimoVia: Record<string, 'http' | 'mqtt' | null>
   ultimoRespuestaAt: Record<string, number>
@@ -136,13 +143,6 @@ interface HornoState {
 }
 
 const MAX_HISTORIAL = 500
-
-// Estados en los que la horneada ya terminó (por fin, alarma o parada): el final quedó visto.
-function esEstadoTerminal(estado: string | null): boolean {
-  return estado === 'finalizado' || estado === 'alarma_exceso' || estado === 'alarma_critica'
-    || estado === 'alarma_sensor' || estado === 'detenido_manualmente' || estado === 'emergencia'
-    || estado === 'error'
-}
 
 // Umbral 1700000000 (~nov 2023): descarta epoch/t0 sin NTP (0) o derivados de millis().
 export const UNIX_MINIMO = 1700000000
@@ -262,6 +262,7 @@ export const useHornoStore = create<HornoState>((set, get) => ({
   curvaFactorMap: {},
   tempIniciosMap: {},
   mqttConectado: false,
+  curvaFinal: {},
   continuarEpoch: {},
   ultimoVia: {},
   ultimoRespuestaAt: {},
@@ -772,7 +773,9 @@ export const useHornoStore = create<HornoState>((set, get) => ({
       historialTemp: histActual,
       tInicio: tInicioActual,
       xAhoraFinal: (lastDataT - tInicioActual) / 60000,
-      terminada: esEstadoTerminal(s.estados[id]?.estado ?? null),
+      // Que el estado sea terminal no alcanza: terminada la marca asegurarCurvaFinal con la curva completa
+      terminada: false,
+      ...(s.curvaEpochMap[id] != null ? { epoch: s.curvaEpochMap[id]! } : {}),
     }
     try { localStorage.setItem(STORAGE_KEYS.SNAPSHOT(id), JSON.stringify(snap)) } catch {}
     const snapshots = { ...s.snapshots, [id]: snap }

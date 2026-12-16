@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { espaciarMismoMinuto } from '../utils/espaciarPuntos'
 import { useHornoStore, anclaCurva, UMBRAL_REBASE_MS, UNIX_MINIMO } from '../store/hornoStore'
-import { suscribirEstado, suscribirNotif, suscribirCurvaMeta, suscribirOnline, publicarComando, estaConectado, detenerMQTT, iniciarMQTT } from '../services/mqttService'
+import { suscribirEstado, suscribirNotif, suscribirCurvaMeta, suscribirOnline, publicarComando, estaConectado, detenerMQTT, iniciarMQTT, vigilarEstadoMQTT } from '../services/mqttService'
+import { esperaReintento } from '../utils/reintentos'
 import { postComando, getProgramas, getConfig, getEstado, getCurva, refreshIPCache, paginarCurvaCompleta, getEventos, postHora, deleteProgramado } from '../services/hornoService'
 import { CurvaGrafico } from '../components/CurvaGrafico'
 import { SelectorHorno } from '../components/SelectorHorno'
@@ -15,7 +16,7 @@ import type { PuntoCurva, Programa } from '../types/horno'
 import { esProcesoActivo, esProgramaActivo } from '../types/horno'
 import { exportarInformeHorneada, exportarCurvaHorno, resolverProgramaDesdeHistorial } from '../utils/exportarInforme'
 import { prepararExportacion } from '../utils/preparaExport'
-import { completarCurvaAlAbrir, bajarCurvaHastaTotal } from '../utils/completarCurva'
+import { asegurarCurvaFinal, resguardarCurvaAnterior } from '../utils/completarCurva'
 import type { ExtraExport } from '../utils/preparaExport'
 
 function mesetaRestante(puntos: PuntoCurva[], ahora: number): { restanteMin: number; progreso: number } | null {
@@ -84,6 +85,14 @@ export function HornoPage() {
   const lastHttpFallbackRef  = useRef(0)
   // >0 mientras corre resincronizarCurvaReal: frena los polls incrementales de /curva
   const resyncEnCursoRef     = useRef(0)
+  // Generación del resync con reintentos: subirla cancela el que esté esperando
+  const resyncGenRef         = useRef(0)
+  // Generación del resync que todavía no logró bajar la curva (también frena los polls mientras espera)
+  const resyncPendienteRef   = useRef<number | null>(null)
+  const montadoRef           = useRef(true)
+  // Poll incremental de /curva: un solo pedido en vuelo y espera creciente ante errores
+  const pollCurvaRef         = useRef({ hornoId: '', enVuelo: false, proximo: 0, fallos: 0 })
+  const fallosFinalRef       = useRef(0)
   type CurvaMetaPaso = { v: number; t: number; d: number }
   type CurvaMetaPayload = { nombre: string; idx: number; tempInicio?: number; pasos: CurvaMetaPaso[] }
   const curvaMetaRef = useRef<CurvaMetaPayload | null>(null)
@@ -98,8 +107,9 @@ export function HornoPage() {
   const [modalConfirmarTermocupla, setModalConfirmarTermocupla] = useState(false)
   const [modalNtfy, setModalNtfy]               = useState(false)
   const [exportando, setExportando]             = useState(false)
-  // true mientras se baja la curva del equipo en segundo plano (apertura con el horno inactivo, fin de horneada)
-  const [completandoCurva, setCompletandoCurva]   = useState(false)
+  // Bajada de los datos finales de la curva: 'bajando', 'falta' (falló, se reintenta) o null
+  const curvaFinal = useHornoStore((s) => hornoId ? s.curvaFinal[hornoId] ?? null : null)
+  const [resguardando, setResguardando] = useState(false)
   const [toasts, setToasts] = useState<{ id: number; msg: string; tipo: 'info' | 'warn' | 'error' }[]>([])
   // LWT del firmware (topic /online). Sin dato (firmware viejo) = null = no se muestra nada.
   const onlineMQTT = useHornoStore((s) => hornoId ? s.onlineMQTT[hornoId] ?? null : null)
@@ -110,20 +120,32 @@ export function HornoPage() {
 
   useEffect(() => {
     if (!horno) return
-    let ultimoFetchCurva = 0
-    const unsub = suscribirEstado(horno.hornoId, (data) => {
+    const id = horno.hornoId
+    if (pollCurvaRef.current.hornoId !== id) pollCurvaRef.current = { hornoId: id, enVuelo: false, proximo: 0, fallos: 0 }
+    const unsub = suscribirEstado(id, (data) => {
       setEstado(data)
-      registrarRespuesta(horno.hornoId, 'mqtt')
-      if (esProcesoActivo(data.estado) && resyncEnCursoRef.current === 0) {
-        const ahora = Date.now()
-        if (ahora - ultimoFetchCurva >= 5000) {
-          ultimoFetchCurva = ahora
-          const desde = useHornoStore.getState().curvaDesdeMap[horno.hornoId] ?? 0
-          getCurva(horno.hornoId, desde)
-            .then(resp => useHornoStore.getState().aplicarCurvaFirmware(horno.hornoId, resp))
-            .catch(e => console.error('[CURVA_INCREMENTAL]', e))
-        }
-      }
+      registrarRespuesta(id, 'mqtt')
+      if (!esProcesoActivo(data.estado) || resyncEnCursoRef.current > 0) return
+      // Primer mensaje en proceso: el efecto de estado todavía no decidió si hay que resincronizar
+      if (!esProcesoActivo(estadoPrevioRef.current)) return
+      if (resyncPendienteRef.current !== null && resyncPendienteRef.current === resyncGenRef.current) return
+      const poll = pollCurvaRef.current
+      const ahora = Date.now()
+      if (poll.enVuelo || ahora < poll.proximo) return
+      poll.enVuelo = true
+      poll.proximo = ahora + 5000
+      const desde = useHornoStore.getState().curvaDesdeMap[id] ?? 0
+      getCurva(id, desde)
+        .then(resp => {
+          poll.fallos = 0
+          useHornoStore.getState().aplicarCurvaFirmware(id, resp)
+        })
+        .catch(e => {
+          poll.fallos++
+          poll.proximo = Date.now() + esperaReintento(poll.fallos)
+          console.error('[CURVA_INCREMENTAL]', e)
+        })
+        .finally(() => { poll.enVuelo = false })
     })
     return unsub
   }, [horno, setEstado, registrarRespuesta])
@@ -131,6 +153,30 @@ export function HornoPage() {
   useEffect(() => {
     loadCurvaFromStorage()
   }, [loadCurvaFromStorage])
+
+  useEffect(() => {
+    montadoRef.current = true
+    return () => { montadoRef.current = false }
+  }, [])
+
+  // Cambio de horno: el resync que esté reintentando era del anterior
+  const hornoResyncRef = useRef(hornoId)
+  useEffect(() => {
+    if (hornoResyncRef.current === hornoId) return
+    hornoResyncRef.current = hornoId
+    resyncGenRef.current++
+    fallosFinalRef.current = 0
+  }, [hornoId])
+
+  // Datos finales que no se pudieron bajar: reintento automático con espera creciente
+  useEffect(() => {
+    if (!hornoId) return
+    if (curvaFinal === null) { fallosFinalRef.current = 0; return }
+    if (curvaFinal !== 'falta' || esProcesoActivo(estado?.estado) || estado?.corteLuz) return
+    fallosFinalRef.current++
+    const timer = setTimeout(() => { asegurarCurvaFinal(hornoId) }, esperaReintento(fallosFinalRef.current))
+    return () => clearTimeout(timer)
+  }, [hornoId, curvaFinal, estado?.estado, estado?.corteLuz])
 
   // Mostrar instrucciones ntfy la primera vez que se abre con este horno
   useEffect(() => {
@@ -260,6 +306,8 @@ export function HornoPage() {
     lastHttpFallbackRef.current = 0
     const id = setInterval(() => {
       setTick(n => n + 1)
+      // Reconecta MQTT si no llega el estado del horno, aunque HTTP esté respondiendo (LED "Local")
+      vigilarEstadoMQTT(hornoId)
       const now = Date.now()
       const lastMqtt = useHornoStore.getState().ultimoRespuestaAt[hornoId] ?? 0
       // Si nunca hubo MQTT en esta sesión, contar desde el mount
@@ -267,11 +315,6 @@ export function HornoPage() {
       if (now - ref > 60_000 && now - lastHttpFallbackRef.current > 20_000) {
         lastHttpFallbackRef.current = now
         fetchEstadoFresco(hornoId)
-        // Reconectar MQTT solo si hubo conexión previa (evita reintentos en modo AP)
-        if (lastMqtt > 0 && !estaConectado()) {
-          detenerMQTT()
-          iniciarMQTT()
-        }
       }
     }, 2000)
     return () => clearInterval(id)
@@ -282,6 +325,24 @@ export function HornoPage() {
     setToasts(prev => [...prev, { id, msg, tipo }])
     setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 5000)
   }, [])
+
+  // El fin se informa con la curva ya completada; si no se pudo bajar en 45 s, se dice
+  const informarFin = useCallback(async (hid: string, texto: string) => {
+    const resuelto = () => {
+      const s = useHornoStore.getState()
+      const snap = s.snapshots[hid]
+      return snap?.terminada === true || snap?.finalPerdido === true || s.curvaFinal[hid] === 'falta'
+    }
+    if (!resuelto()) {
+      await new Promise<void>(resolve => {
+        const fin = () => { clearTimeout(timer); unsub(); resolve() }
+        const timer = setTimeout(fin, 45_000)
+        const unsub = useHornoStore.subscribe(() => { if (resuelto()) fin() })
+      })
+    }
+    if (useHornoStore.getState().snapshots[hid]?.terminada === true) mostrarToast(texto, 'info')
+    else mostrarToast(`${texto}. Faltan datos finales de la curva.`, 'warn')
+  }, [mostrarToast])
 
   // Corte de luz detectado por campo cl del estado
   useEffect(() => {
@@ -397,7 +458,7 @@ export function HornoPage() {
         const msg = notif.msg?.replace(/(\d+)C\b/, '$1°C') ?? 'Meseta alcanzada'
         mostrarToast(`${horno.nombre}: ${msg}`, 'info')
       } else if (notif.tipo === 'fin') {
-        mostrarToast(`${horno.nombre}: ${notif.msg ?? 'Horneado finalizado'}`, 'info')
+        informarFin(horno.hornoId, `${horno.nombre}: ${notif.msg ?? 'Horneado finalizado'}`)
       } else if (notif.tipo === 'alarma_critica') {
         mostrarToast(`${horno.nombre}: ${notif.msg ?? '¡ALARMA! Temperatura máxima superada'}`, 'error')
       } else if (notif.tipo === 'alarma_sensor') {
@@ -413,7 +474,7 @@ export function HornoPage() {
       }
     })
     return unsub
-  }, [horno, mostrarToast])
+  }, [horno, mostrarToast, informarFin])
 
   async function enviarCmd(cmd: string) {
     if (!horno) return
@@ -444,6 +505,14 @@ export function HornoPage() {
     const st = useHornoStore.getState()
     const conexion = calcularEstadoConexion(st.ultimoVia[horno.hornoId] ?? null, st.ultimoRespuestaAt[horno.hornoId] ?? 0)
     if (conexion === 'offline' && !confirm('Sin respuesta reciente del horno. ¿Enviar igual?')) return
+    setResguardando(true)
+    try {
+      if (!(await resguardarCurvaAnterior(horno.hornoId))) return
+    } finally {
+      setResguardando(false)
+    }
+    // La bajada puede tardar: el horno pudo arrancar mientras tanto
+    if (esProgramaActivo(useHornoStore.getState().estados[horno.hornoId]?.estado)) return
     localStorage.setItem(STORAGE_KEYS.ULTIMO_PROG(horno.hornoId), String(idx))
     feedbackBoton()
     await enviarCmd(`ejecutar:${idx}`)
@@ -494,8 +563,10 @@ export function HornoPage() {
         const prep = await prepararExportacion(horno.hornoId, snapshot)
         snap = prep.snap
         extra = prep.extra
+        if (extra.sinCompletar) mostrarToast('No se pudo completar la curva desde el horno. El archivo puede estar incompleto.', 'warn')
       } catch (e) {
         console.error('[EXPORTAR] preparación falló, se exporta con datos locales', e)
+        mostrarToast('No se pudo completar la curva desde el horno. El archivo puede estar incompleto.', 'warn')
       }
       if (snap.modo === 'programa') { exportarInformeHorneada(snap, extra); return }
       const r = await resolverProgramaDesdeHistorial(horno.hornoId, snap)
@@ -506,19 +577,18 @@ export function HornoPage() {
     }
   }
 
-  // Marca la bajada de curva en segundo plano: texto "Completando curva…" y frena los polls
-  // incrementales de /curva mientras corre (igual que resincronizarCurvaReal)
-  function enSegundoPlanoCurva(bajando: boolean) {
-    if (bajando) resyncEnCursoRef.current++
-    else resyncEnCursoRef.current = Math.max(0, resyncEnCursoRef.current - 1)
-    setCompletandoCurva(bajando)
-  }
-
-  async function resincronizarCurvaReal(hornoId: string, tAncla: number): Promise<number | null> {
+  // Un intento de bajar la curva entera y fusionarla. ok = false: hay que reintentar.
+  // primerTemp = temperatura del primer punto, null si el equipo no tiene puntos.
+  async function resincronizarCurvaReal(
+    hornoId: string,
+    tAncla: number,
+    vigente: () => boolean = () => true,
+  ): Promise<{ ok: boolean; primerTemp: number | null }> {
     resyncEnCursoRef.current++
     try {
       // Paginado compartido con la exportación (hornoService.paginarCurvaCompleta)
-      const { epoch: epochBuffer, t0: t0Buffer, f: fPrimera, desde, pts: todos } = await paginarCurvaCompleta(hornoId)
+      const { epoch: epochBuffer, t0: t0Buffer, f: fPrimera, desde, pts: todos, parcial } = await paginarCurvaCompleta(hornoId)
+      if (!vigente()) return { ok: false, primerTemp: null }
       if (todos.length) {
         // Reanudación: el equipo re-basó su reloj → corregir ancla, historial y teórica antes del merge
         const respAncla = { epoch: epochBuffer, t0: t0Buffer }
@@ -531,17 +601,50 @@ export function HornoPage() {
             && Math.abs(epochBuffer * 1000 - tAncla) > UMBRAL_REBASE_MS) {
           respAncla.t0 = Math.round(tAncla / 1000)
         }
+        // Bajada cortada que no llega hasta lo ya guardado: aplicarla dejaría menos datos que ahora
+        if (parcial) {
+          const st = useHornoStore.getState()
+          const local = st.curvaEpochMap[hornoId] === epochBuffer ? (st.historialTemps[hornoId] ?? []) : []
+          const hastaT = (anclaCurva(respAncla) ?? tAncla) + todos[todos.length - 1].m * 60000
+          if (local.length > 0 && local[local.length - 1].t > hastaT) return { ok: false, primerTemp: null }
+        }
         useHornoStore.getState().rebasarCurva(hornoId, respAncla, todos[0].m)
         const anclaReal = anclaCurva(respAncla) ?? tAncla
         useHornoStore.getState().reemplazarCurvaCompleta(hornoId, epochBuffer, desde, anclaReal, todos, fPrimera)
-        return todos[0].t
+        return { ok: true, primerTemp: todos[0].t }
       }
+      return { ok: true, primerTemp: null }
     } catch (e) {
       console.error('[CURVA_RESYNC] error', e)
+      return { ok: false, primerTemp: null }
     } finally {
       resyncEnCursoRef.current--
     }
-    return null
+  }
+
+  // Resync al abrir con proceso activo: reintenta a los 5, 10, 20, 40 y 60 s hasta lograrlo.
+  // null = cancelado (terminó la horneada, arrancó otra, cambió el horno o se salió de la pantalla).
+  async function resincronizarConReintento(
+    hornoId: string,
+    tAncla: number,
+    alFallar?: () => void,
+  ): Promise<{ primerTemp: number | null } | null> {
+    const gen = ++resyncGenRef.current
+    const vigente = () => gen === resyncGenRef.current && montadoRef.current
+      && useHornoStore.getState().hornoActivoId === hornoId
+    resyncPendienteRef.current = gen
+    try {
+      for (let fallos = 1; ; fallos++) {
+        const r = await resincronizarCurvaReal(hornoId, tAncla, vigente)
+        if (!vigente()) return null
+        if (r.ok) return { primerTemp: r.primerTemp }
+        alFallar?.()
+        await new Promise(resolve => setTimeout(resolve, esperaReintento(fallos)))
+        if (!vigente()) return null
+      }
+    } finally {
+      if (resyncPendienteRef.current === gen) resyncPendienteRef.current = null
+    }
   }
 
   async function calcularYGuardarCurva(esNuevo: boolean, keepHistorial = false) {
@@ -549,9 +652,13 @@ export function HornoPage() {
     const hornoId     = horno.hornoId
     const tCapture    = Date.now()
     const tempCapture = estado.temperatura
-    const etapaTotal  = estado.etapaTotal
-    const etapa       = estado.etapa
+    let etapaTotal    = estado.etapaTotal
+    let etapa         = estado.etapa
     let tempObj       = estado.tempObj
+    // Reapertura: el resync queda reservado desde ya, para que el poll incremental no se cuele
+    // durante las esperas previas (tempObj, curvaMeta)
+    const genReservada = esNuevo ? null : ++resyncGenRef.current
+    if (genReservada !== null) resyncPendienteRef.current = genReservada
 
     if (tempObj <= 0) {
       await new Promise(resolve => setTimeout(resolve, 2500))
@@ -616,12 +723,10 @@ export function HornoPage() {
       // Teórica provisional: curvaMeta es retained y ya trae nombre, pasos y tempInicio.
       // Mostrarla antes del resync (pedidos /curva en serie por MQTT, lento) con el ancla
       // heurística; al terminar el resync se vuelve a aplicar con el ancla real.
-      for (let i = 0; i < 4 && curvaMetaRef.current === null; i++) {
-        await new Promise(resolve => setTimeout(resolve, 250))
-      }
-      const metaProv = curvaMetaRef.current
-      if (metaProv && typeof metaProv.tempInicio === 'number'
-          && useHornoStore.getState().hornoActivoId === hornoId) {
+      const aplicarProvisional = () => {
+        const metaProv = curvaMetaRef.current
+        if (provisionalAplicada || !metaProv || typeof metaProv.tempInicio !== 'number'
+            || useHornoStore.getState().hornoActivoId !== hornoId) return
         const previo = useHornoStore.getState()
         const tInicioMapPrevio = previo.tIniciosMap[hornoId] ?? null
         const histVacio = (previo.historialTemps[hornoId] ?? []).length === 0
@@ -637,13 +742,29 @@ export function HornoPage() {
             : {}),
         }))
       }
-      const primerTemp = await resincronizarCurvaReal(hornoId, tAncla)
+      for (let i = 0; i < 4 && curvaMetaRef.current === null; i++) {
+        await new Promise(resolve => setTimeout(resolve, 250))
+      }
+      aplicarProvisional()
+      if (genReservada !== resyncGenRef.current) return  // terminó o cambió de horno durante la espera
+      // Se consume antes del resync, que puede tardar minutos o cancelarse
+      const tempPrevia = tempInicioPreviaRef.current
+      tempInicioPreviaRef.current = null
+      // Mientras falla se reintenta; si curvaMeta llega tarde, la provisional se aplica ahí
+      const resync = await resincronizarConReintento(hornoId, tAncla, aplicarProvisional)
+      if (resync === null) return
+      const primerTemp = resync.primerTemp
+      // El resync pudo tardar: etapa y objetivo para el match del programa, los de ahora
+      const frescoResync = useHornoStore.getState().estado
+      if (frescoResync && frescoResync.tempObj > 0) {
+        etapaTotal = frescoResync.etapaTotal
+        etapa = frescoResync.etapa
+        tempObj = frescoResync.tempObj
+      }
       const epochNuevo = useHornoStore.getState().curvaEpochMap[hornoId] ?? null
       // tempInicio guardado antes del resync: vale si el epoch no cambió (misma horneada),
       // aunque el re-base haya invalidado el ancla de tiempo.
       // En reapertura en frío el map ya fue nulleado por clearCurvaTeorica(): usar la captura.
-      const tempPrevia = tempInicioPreviaRef.current
-      tempInicioPreviaRef.current = null
       const tempMismaHorneada =
         (epochPrevio !== null && epochPrevio === epochNuevo)
           ? (s.tempIniciosMap[hornoId] ??
@@ -706,13 +827,15 @@ export function HornoPage() {
     }
 
     if (esNuevo) {
+      resyncGenRef.current++  // cancela un resync de apertura que siga reintentando
       // keepHistorial=true: viene de "continuar" post corte de luz — preserva
       // el historial del teléfono para mostrar la curva pre-corte en el gráfico.
       if (!keepHistorial) resetHistorial()
       clearCurvaTeorica()
       useHornoStore.getState().limpiarSnapshot(hornoId)
       if (!keepHistorial) {
-        const primerTempReal = await resincronizarCurvaReal(hornoId, tAncla)
+        // Un solo intento: si falla, sigue el poll incremental con su propia espera
+        const { primerTemp: primerTempReal } = await resincronizarCurvaReal(hornoId, tAncla)
         if (primerTempReal !== null) {
           tempAncla = primerTempReal
           const anclaCorregida = useHornoStore.getState().tIniciosMap[hornoId]
@@ -787,6 +910,7 @@ export function HornoPage() {
       estadoActual === 'emergencia' || estadoActual === 'error'
 
     const iniciarSesionDirecta = () => {
+      resyncGenRef.current++
       resetHistorial()
       clearCurvaTeorica()
       if (hornoId) useHornoStore.getState().limpiarSnapshot(hornoId)
@@ -826,7 +950,7 @@ export function HornoPage() {
         if (actualPrograma) {
           calcularYGuardarCurva(false)
         } else if (hornoId) {
-          resincronizarCurvaReal(hornoId, Date.now() - procesoMs)
+          resincronizarConReintento(hornoId, Date.now() - procesoMs)
         }
       }
     } else if ((prev === 'idle' || prev === 'finalizado') && actualActivo) {
@@ -841,6 +965,7 @@ export function HornoPage() {
         iniciarSesionDirecta()
       }
     } else if (prevEraActivo && actualInactivo) {
+      resyncGenRef.current++  // terminó: un resync de apertura pendiente ya no corresponde
       const esCorteLuzTransicion = prevCorteLuzRef.current
       if (hornoId && esCorteLuzTransicion) {
         // El firmware rebootó por corte de luz: NO limpiar historial ni ancla.
@@ -849,15 +974,10 @@ export function HornoPage() {
         // reconstruya la curva desde el principio del programa.
         useHornoStore.getState().flushHistorial()
       } else if (hornoId) {
-        // Pagina hasta cubrir el total del equipo (antes pedía una sola página de 150 puntos)
-        enSegundoPlanoCurva(true)
-        bajarCurvaHastaTotal(hornoId)
-          .catch(e => console.error('[CURVA_FINAL]', e))
-          .finally(() => {
-            enSegundoPlanoCurva(false)
-            clearCurvaTeorica()
-            useHornoStore.getState().flushHistorial()
-          })
+        // Primero queda guardado lo que hay (sin marcar terminada); después se baja hasta el total
+        clearCurvaTeorica()
+        useHornoStore.getState().flushHistorial()
+        asegurarCurvaFinal(hornoId)
       } else {
         clearCurvaTeorica()
         useHornoStore.getState().flushHistorial()
@@ -869,10 +989,7 @@ export function HornoPage() {
         if (!st.snapshots[hornoId] && (st.historialTemps[hornoId]?.length ?? 0) > 0) clearCurvaTeorica()
         // Horno inactivo (no activo ni con corte de luz esperando decisión): completar en segundo
         // plano lo que falte desde el equipo (horneada que terminó con la app cerrada)
-        if (!estado?.corteLuz) {
-          completarCurvaAlAbrir(hornoId, enSegundoPlanoCurva)
-            .catch(e => console.error('[CURVA_RECUPERACION]', e))
-        }
+        if (!estado?.corteLuz) asegurarCurvaFinal(hornoId)
       }
     }
 
@@ -970,10 +1087,10 @@ export function HornoPage() {
             </button>
             <button
               onClick={() => arrancarProgramadoYa(programadoIdx, nombreAgendado)}
-              disabled={programadoIdx < 0}
+              disabled={programadoIdx < 0 || resguardando}
               className="flex-1 py-2 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-lg text-sm font-semibold transition active:scale-95 duration-75"
             >
-              Arrancar ya
+              {resguardando ? 'Bajando curva…' : 'Arrancar ya'}
             </button>
           </div>
         </div>
@@ -1163,15 +1280,28 @@ export function HornoPage() {
         </div>
       )}
 
-      {completandoCurva && (
+      {curvaFinal === 'bajando' && !enProceso && (
         <p className="text-center text-xs text-neutral-400 mb-2">Completando curva…</p>
+      )}
+
+      {curvaFinal !== null && !enProceso && snapshot && snapshot.terminada !== true && (
+        <div className="bg-yellow-900/30 border border-yellow-800 rounded-lg p-4 mb-4 flex items-center justify-between gap-3">
+          <p className="text-yellow-400 font-semibold">Faltan datos finales</p>
+          <button
+            onClick={() => { feedbackBoton(); fallosFinalRef.current = 0; asegurarCurvaFinal(horno.hornoId) }}
+            disabled={curvaFinal === 'bajando'}
+            className="shrink-0 text-xs text-yellow-400 border border-yellow-800 rounded px-2 py-1 hover:bg-yellow-900/50 disabled:opacity-50 transition active:scale-95 duration-75"
+          >
+            Reintentar
+          </button>
+        </div>
       )}
 
       {!enProceso && snapshot && (
         <div className="flex justify-center mb-4">
           <button
             onClick={exportar}
-            disabled={exportando}
+            disabled={exportando || curvaFinal === 'bajando'}
             className="px-6 py-3 bg-neutral-800 hover:bg-neutral-700 active:scale-95 rounded-lg font-semibold tracking-wide transition-all duration-75 border border-neutral-700 disabled:opacity-50"
           >
             {exportando ? 'Preparando...' : snapshot.modo === 'directa' ? 'Exportar informe / curva' : 'Exportar informe'}
