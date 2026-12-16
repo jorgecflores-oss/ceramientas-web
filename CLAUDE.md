@@ -299,6 +299,8 @@ No hay detección por AP: iOS/WebKit bloquea pedidos a `http://192.168.4.1` desd
 
 - Fix (2026-12-15): LED fijo en Local con MQTT caído y HTTP andando (cierra el "visto y no tocado" anterior). HornoPage, tick de fallback: si `ultimoVia` es `http` pide `/estado` cada 20 s; con `mqtt` sigue esperando 60 s de silencio. `VENTANA_LOCAL` sin cambios (30 s). Build OK. Probado en Chrome headless con horno y broker simulados: 3 min en Local sin pasar a Offline, temperatura actualizada cada ~20 s, vuelve a Online y deja de pedir por HTTP al volver MQTT. Sin probar en horno.
 
+- Fix (2026-12-16): tolerancia de etapa otra vez en 2 °C, igual que `toleranciaTemp` del firmware (`3fee2fb`). `TOLERANCIA_TEMP` 0 → 2 (curvaTeorica.ts) y el cruce de etapa de `calcularResumenEtapas` (exportarInforme.ts) la usa: subida `>= objetivo − 2`, bajada `<= objetivo + 2`. Build OK, sin probar en horno.
+
 ## Notas arquitectura relevantes
 
 ### OTA (ConfigPage)

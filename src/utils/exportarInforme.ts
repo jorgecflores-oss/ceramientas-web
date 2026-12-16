@@ -3,7 +3,7 @@ import type { Paso } from '../types/horno'
 import type { Snapshot } from '../store/hornoStore'
 import { getHistorial } from '../services/historialService'
 import { getProgramas } from '../services/hornoService'
-import { calcularCurvaTeorica, primerPasoPendiente, curvaDesdeArranque } from './curvaTeorica'
+import { calcularCurvaTeorica, primerPasoPendiente, curvaDesdeArranque, TOLERANCIA_TEMP } from './curvaTeorica'
 import { bloqueEventos, lineaMinuto0 } from './preparaExport'
 import type { ExtraExport } from './preparaExport'
 
@@ -140,7 +140,9 @@ function calcularResumenEtapas(
       const desdeMs = inicioRealMs
       const ascendente = delta >= 0
       const cruce = historial.find(p =>
-        p.t >= desdeMs && (ascendente ? p.temp >= paso.temperatura : p.temp <= paso.temperatura)
+        p.t >= desdeMs && (ascendente
+          ? p.temp >= paso.temperatura - TOLERANCIA_TEMP
+          : p.temp <= paso.temperatura + TOLERANCIA_TEMP)
       )
       if (cruce) {
         const minReal = (cruce.t - desdeMs) / 60000
